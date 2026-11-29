@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Cukkoo12/ctxproof/actions/workflows/ci.yml/badge.svg)](https://github.com/Cukkoo12/ctxproof/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Cukkoo12/ctxproof)](https://github.com/Cukkoo12/ctxproof/releases/latest)
+[![M8ven Score](https://m8ven.ai/badge/mcp/cukkoo12-ctxproof-x76e9m?v=c9c3de9e57ad569c1fae55892714bb9c)](https://m8ven.ai/mcp/cukkoo12-ctxproof-x76e9m?s=readme)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Context-rot, diff-hygiene, claim-verification, and MCP guardrail tool for AI coding agents.**
