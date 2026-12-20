@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -13,7 +15,7 @@ use crate::docs::check_docs_with_config;
 use crate::manifests::ProjectManifests;
 use crate::model::Report;
 use crate::symbols::{RepoIndex, read_symbol_source};
-use crate::verify::{inspect_receipts, run_verified};
+use crate::verify::{inspect_receipts, run_verified_with_options};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -60,6 +62,7 @@ pub fn serve_loop<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<()> {
     let mut line = String::new();
+    let mut index_cache: BTreeMap<PathBuf, RepoIndex> = BTreeMap::new();
     loop {
         line.clear();
         let read = reader.read_line(&mut line)?;
@@ -92,7 +95,7 @@ pub fn serve_loop<R: BufRead, W: Write>(
             continue;
         };
         let _ = req.jsonrpc;
-        let resp = handle_request(default_root, id, &req.method, &req.params);
+        let resp = handle_request(default_root, &mut index_cache, id, &req.method, &req.params);
         write_frame(writer, &resp)?;
     }
     Ok(())
@@ -105,7 +108,13 @@ fn write_frame<W: Write>(writer: &mut W, resp: &RpcResponse) -> Result<()> {
     Ok(())
 }
 
-fn handle_request(default_root: &Path, id: Value, method: &str, params: &Value) -> RpcResponse {
+fn handle_request(
+    default_root: &Path,
+    index_cache: &mut BTreeMap<PathBuf, RepoIndex>,
+    id: Value,
+    method: &str,
+    params: &Value,
+) -> RpcResponse {
     match method {
         "initialize" => RpcResponse {
             jsonrpc: "2.0",
@@ -132,7 +141,7 @@ fn handle_request(default_root: &Path, id: Value, method: &str, params: &Value) 
             result: Some(json!({ "tools": tool_schemas() })),
             error: None,
         },
-        "tools/call" => call_tool(default_root, id, params),
+        "tools/call" => call_tool(default_root, index_cache, id, params),
         other => RpcResponse {
             jsonrpc: "2.0",
             id,
@@ -179,6 +188,10 @@ fn tool_schemas() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Command tokens, e.g. [\"cargo\", \"test\", \"--locked\"]."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "Optional timeout in seconds overriding .ctxproof.toml [verify].timeout_secs (0 disables timeout)."
                     }
                 },
                 "required": ["command"]
@@ -234,7 +247,12 @@ fn tool_schemas() -> Value {
     ])
 }
 
-fn call_tool(default_root: &Path, id: Value, params: &Value) -> RpcResponse {
+fn call_tool(
+    default_root: &Path,
+    index_cache: &mut BTreeMap<PathBuf, RepoIndex>,
+    id: Value,
+    params: &Value,
+) -> RpcResponse {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params
         .get("arguments")
@@ -259,7 +277,13 @@ fn call_tool(default_root: &Path, id: Value, params: &Value) -> RpcResponse {
     let result = match name {
         "verify_docs" => {
             let fix = args.get("fix").and_then(|v| v.as_bool()).unwrap_or(false);
-            run_docs(root, fix).map(format_report_payload)
+            Config::load(root).and_then(|cfg| {
+                let idx = get_or_refresh_index(index_cache, root, &cfg)?;
+                let manifests = ProjectManifests::discover(idx);
+                Ok(format_report_payload(check_docs_with_config(
+                    idx, &manifests, &cfg, fix,
+                )))
+            })
         }
         "verify_diff" => check_diff(root).map(format_report_payload),
         "run_verified" => {
@@ -275,22 +299,39 @@ fn call_tool(default_root: &Path, id: Value, params: &Value) -> RpcResponse {
             if cmd.is_empty() {
                 Err(anyhow::anyhow!("`command` array must be non-empty"))
             } else {
-                run_verified(root, &cmd).map(|(report, receipt)| {
-                    let text = format!("{}\n---\n{}", report.render_text(), receipt.compact_output);
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": { "report": report, "receipt": receipt },
-                        "isError": !report.ok
-                    })
+                Config::load(root).and_then(|cfg| {
+                    let timeout_secs = args
+                        .get("timeout_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(cfg.verify.timeout_secs);
+                    let timeout = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
+                    let max_bytes = if cfg.verify.max_output_bytes == 0 {
+                        8 * 1024 * 1024
+                    } else {
+                        cfg.verify.max_output_bytes
+                    };
+                    run_verified_with_options(root, &cmd, timeout, max_bytes).map(
+                        |(report, receipt)| {
+                            let text = format!(
+                                "{}\n---\n{}",
+                                report.render_text(),
+                                receipt.compact_output
+                            );
+                            json!({
+                                "content": [{ "type": "text", "text": text }],
+                                "structuredContent": { "report": report, "receipt": receipt },
+                                "isError": !report.ok
+                            })
+                        },
+                    )
                 })
             }
         }
         "check_claims" => {
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             Config::load(root).and_then(|cfg| {
-                RepoIndex::build(root)
-                    .and_then(|idx| check_claims_with_config(&idx, &cfg, text))
-                    .map(format_report_payload)
+                let idx = get_or_refresh_index(index_cache, root, &cfg)?;
+                check_claims_with_config(idx, &cfg, text).map(format_report_payload)
             })
         }
         "repo_map" => {
@@ -300,11 +341,13 @@ fn call_tool(default_root: &Path, id: Value, params: &Value) -> RpcResponse {
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .unwrap_or(120);
-            render_repo_map(root, filter, max_entries).map(|map_text| {
-                json!({
+            Config::load(root).and_then(|cfg| {
+                let idx = get_or_refresh_index(index_cache, root, &cfg)?;
+                let map_text = render_repo_map_from_index(idx, filter, max_entries);
+                Ok(json!({
                     "content": [{ "type": "text", "text": map_text }],
                     "isError": false
-                })
+                }))
             })
         }
         "read_symbol" => {
@@ -313,10 +356,13 @@ fn call_tool(default_root: &Path, id: Value, params: &Value) -> RpcResponse {
             if sym.trim().is_empty() {
                 Err(anyhow::anyhow!("`symbol` must be non-empty"))
             } else {
-                render_symbol_slices(root, sym, file_hint, 5).map(|text| {
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": false
+                Config::load(root).and_then(|cfg| {
+                    let idx = get_or_refresh_index(index_cache, root, &cfg)?;
+                    render_symbol_slices_from_index(idx, sym, file_hint, 5).map(|text| {
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        })
                     })
                 })
             }
@@ -407,11 +453,23 @@ fn resolve_mcp_root(default_root: &Path, args: &Value) -> Result<PathBuf> {
     Ok(canon)
 }
 
-fn run_docs(root: &Path, fix: bool) -> Result<Report> {
-    let config = Config::load(root)?;
-    let index = RepoIndex::build(root)?;
-    let manifests = ProjectManifests::discover(&index);
-    Ok(check_docs_with_config(&index, &manifests, &config, fix))
+fn get_or_refresh_index<'a>(
+    cache: &'a mut BTreeMap<PathBuf, RepoIndex>,
+    root: &Path,
+    config: &Config,
+) -> Result<&'a RepoIndex> {
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    match cache.entry(key.clone()) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            let built = RepoIndex::build_with_config(&key, config)?;
+            Ok(slot.insert(built))
+        }
+        std::collections::btree_map::Entry::Occupied(slot) => {
+            let idx = slot.into_mut();
+            idx.refresh(config)?;
+            Ok(idx)
+        }
+    }
 }
 
 fn format_report_payload(report: Report) -> Value {
@@ -424,9 +482,18 @@ fn format_report_payload(report: Report) -> Value {
     })
 }
 
-/// Renders a compact token-efficient AST map for `root`.
+/// Renders a compact token-efficient AST map for `root`, honoring `.ctxproof.toml` `ignore_paths`.
 pub fn render_repo_map(root: &Path, filter: Option<&str>, max_entries: usize) -> Result<String> {
-    let index = RepoIndex::build(root)?;
+    let config = Config::load(root)?;
+    let index = RepoIndex::build_with_config(root, &config)?;
+    Ok(render_repo_map_from_index(&index, filter, max_entries))
+}
+
+fn render_repo_map_from_index(
+    index: &RepoIndex,
+    filter: Option<&str>,
+    max_entries: usize,
+) -> String {
     let mut out = String::new();
     let mut count = 0usize;
     let needle = filter.map(str::to_ascii_lowercase);
@@ -449,7 +516,7 @@ pub fn render_repo_map(root: &Path, filter: Option<&str>, max_entries: usize) ->
         for sym in matching {
             if count >= max_entries {
                 let _ = writeln!(out, "... truncated at {max_entries} symbols");
-                return Ok(out);
+                return out;
             }
             let _ = writeln!(
                 out,
@@ -462,17 +529,27 @@ pub fn render_repo_map(root: &Path, filter: Option<&str>, max_entries: usize) ->
     if count == 0 {
         let _ = writeln!(out, "(no matching AST symbols)");
     }
-    Ok(out)
+    out
 }
 
-/// Renders exact numbered source slices for matching AST symbols.
+/// Renders exact numbered source slices for matching AST symbols, honoring `.ctxproof.toml` `ignore_paths`.
 pub fn render_symbol_slices(
     root: &Path,
     symbol: &str,
     file_hint: Option<&str>,
     max_matches: usize,
 ) -> Result<String> {
-    let index = RepoIndex::build(root)?;
+    let config = Config::load(root)?;
+    let index = RepoIndex::build_with_config(root, &config)?;
+    render_symbol_slices_from_index(&index, symbol, file_hint, max_matches)
+}
+
+fn render_symbol_slices_from_index(
+    index: &RepoIndex,
+    symbol: &str,
+    file_hint: Option<&str>,
+    max_matches: usize,
+) -> Result<String> {
     let matches = if let Some(hint) = file_hint {
         index.find_symbol(symbol, Some(hint))
     } else if symbol.contains("::") || symbol.contains('.') {
@@ -559,7 +636,37 @@ mod tests {
         let err = resolve_mcp_root(fs_root, &json!({})).unwrap_err();
         assert!(err.to_string().contains("home/root directory"));
 
-        let explicit = resolve_mcp_root(fs_root, &json!({ "root": "d:\\Ai\\ctxproof" })).unwrap();
-        assert_eq!(explicit, PathBuf::from("d:\\Ai\\ctxproof"));
+        let sample_root = if cfg!(windows) {
+            r"C:\work\sample"
+        } else {
+            "/tmp/sample"
+        };
+        let explicit = resolve_mcp_root(fs_root, &json!({ "root": sample_root })).unwrap();
+        assert_eq!(explicit, PathBuf::from(sample_root));
+    }
+
+    #[test]
+    fn mcp_index_cache_honors_ignore_paths_and_refreshes_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("ignored")).unwrap();
+        std::fs::write(
+            dir.path().join(".ctxproof.toml"),
+            "ignore_paths = [\"ignored/**\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn first() {}\n").unwrap();
+        std::fs::write(dir.path().join("ignored/skip.rs"), "pub fn hidden() {}\n").unwrap();
+
+        let cfg = Config::load(dir.path()).unwrap();
+        let mut cache = BTreeMap::new();
+        let idx1 = get_or_refresh_index(&mut cache, dir.path(), &cfg).unwrap();
+        assert!(idx1.find_symbol("hidden", None).is_empty());
+        assert!(!idx1.find_symbol("first", None).is_empty());
+
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn secnd() {}\n").unwrap();
+        let idx2 = get_or_refresh_index(&mut cache, dir.path(), &cfg).unwrap();
+        assert!(idx2.find_symbol("first", None).is_empty());
+        assert!(!idx2.find_symbol("secnd", None).is_empty());
     }
 }

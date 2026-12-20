@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use serde::Serialize;
 use tree_sitter::{Language, Node, Parser};
+
+use crate::config::Config;
 
 /// Programming languages indexed with `tree-sitter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -181,6 +184,9 @@ pub struct FileMeta {
     pub path: PathBuf,
     pub line_count: usize,
     pub language: Option<Lang>,
+    len: u64,
+    mtime: Option<SystemTime>,
+    content_hash: [u8; 32],
 }
 
 /// Repository file + AST symbol index used across doc, diff, and claim verification.
@@ -194,23 +200,32 @@ pub struct RepoIndex {
     pub symbols_by_file: BTreeMap<String, Vec<SymbolEntry>>,
     lowercase_files: BTreeMap<String, String>,
     lowercase_dirs: BTreeMap<String, String>,
+    ignore_paths: Vec<String>,
+    last_refresh: SystemTime,
 }
 
 impl RepoIndex {
     /// Walks `root` (respecting `.gitignore`, while preserving hidden rule folders
     /// like `.github/`, `.cursor/`, `.agents/`) and indexes source symbols.
     pub fn build(root: &Path) -> Result<Self> {
+        Self::build_with_config(root, &Config::default())
+    }
+
+    /// Walks `root` respecting both `.gitignore` and `.ctxproof.toml` `ignore_paths`.
+    pub fn build_with_config(root: &Path, config: &Config) -> Result<Self> {
         let root = std::fs::canonicalize(root)
             .with_context(|| format!("canonicalizing repository root {}", root.display()))?;
+        let scan_started = SystemTime::now();
 
         let mut files = BTreeMap::new();
         let mut dirs = BTreeSet::new();
         let mut lowercase_files = BTreeMap::new();
         let mut lowercase_dirs = BTreeMap::new();
-        let mut symbols_by_name: BTreeMap<String, Vec<SymbolEntry>> = BTreeMap::new();
         let mut symbols_by_file: BTreeMap<String, Vec<SymbolEntry>> = BTreeMap::new();
 
         let projects = ProjectKindFlags::detect(&root);
+        let root_for_filter = root.clone();
+        let ignore_for_filter = config.clone();
         let walker = WalkBuilder::new(&root)
             .hidden(false)
             .git_ignore(true)
@@ -218,7 +233,16 @@ impl RepoIndex {
             .git_exclude(true)
             .filter_entry(move |entry| {
                 let name = entry.file_name().to_string_lossy();
-                !should_skip_dir(name.as_ref(), projects)
+                if should_skip_dir(name.as_ref(), projects) {
+                    return false;
+                }
+                if entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && let Ok(rel) = entry.path().strip_prefix(&root_for_filter)
+                    && !rel.as_os_str().is_empty()
+                {
+                    return !ignore_for_filter.is_dir_ignored(&normalize_rel(rel));
+                }
+                true
             })
             .build();
 
@@ -241,32 +265,27 @@ impl RepoIndex {
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
+            if config.is_path_ignored(&norm) {
+                continue;
+            }
 
             // Record parent directories even if walker filtered intermediate entries.
             record_parent_dirs(&norm, &mut dirs, &mut lowercase_dirs);
 
+            let meta_fs = std::fs::metadata(abs).ok();
+            let len = meta_fs.as_ref().map_or(0, std::fs::Metadata::len);
+            let mtime = meta_fs.and_then(|m| m.modified().ok());
             let language = Lang::from_path(abs);
             let bytes = match std::fs::read(abs) {
                 Ok(b) => b,
                 Err(_) => continue,
             };
+            let content_hash = *blake3::hash(&bytes).as_bytes();
             let line_count = count_lines(&bytes);
             if let Some(lang) = language
                 && let Ok(text) = std::str::from_utf8(&bytes)
             {
                 let entries = extract_symbols(&mut parser, lang, Path::new(&norm), text);
-                for sym in &entries {
-                    symbols_by_name
-                        .entry(sym.name.clone())
-                        .or_default()
-                        .push(sym.clone());
-                    if sym.qualified != sym.name {
-                        symbols_by_name
-                            .entry(sym.qualified.clone())
-                            .or_default()
-                            .push(sym.clone());
-                    }
-                }
                 if !entries.is_empty() {
                     symbols_by_file.insert(norm.clone(), entries);
                 }
@@ -279,10 +298,14 @@ impl RepoIndex {
                     path: PathBuf::from(&norm),
                     line_count,
                     language,
+                    len,
+                    mtime,
+                    content_hash,
                 },
             );
         }
 
+        let symbols_by_name = build_symbols_by_name(&symbols_by_file);
         Ok(Self {
             root,
             projects,
@@ -292,7 +315,180 @@ impl RepoIndex {
             symbols_by_file,
             lowercase_files,
             lowercase_dirs,
+            ignore_paths: config.ignore_paths.clone(),
+            last_refresh: scan_started,
         })
+    }
+
+    /// Incrementally refreshes this index against disk using `(len, mtime)` with a
+    /// Git-style 2-second racy window backed by `blake3` hashes, avoiding redundant
+    /// reads and `tree-sitter` parses across repeated MCP calls.
+    pub fn refresh(&mut self, config: &Config) -> Result<bool> {
+        let projects = ProjectKindFlags::detect(&self.root);
+        if self.ignore_paths != config.ignore_paths
+            || self.projects.unity != projects.unity
+            || self.projects.godot != projects.godot
+        {
+            *self = Self::build_with_config(&self.root, config)?;
+            return Ok(true);
+        }
+
+        let scan_started = SystemTime::now();
+        let racy_cutoff = self.last_refresh.checked_sub(Duration::from_secs(2));
+        let root_for_filter = self.root.clone();
+        let ignore_for_filter = config.clone();
+        let walker = WalkBuilder::new(&self.root)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .filter_entry(move |entry| {
+                let name = entry.file_name().to_string_lossy();
+                if should_skip_dir(name.as_ref(), projects) {
+                    return false;
+                }
+                if entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && let Ok(rel) = entry.path().strip_prefix(&root_for_filter)
+                    && !rel.as_os_str().is_empty()
+                {
+                    return !ignore_for_filter.is_dir_ignored(&normalize_rel(rel));
+                }
+                true
+            })
+            .build();
+
+        let mut seen_files = BTreeSet::new();
+        let mut live_dirs = BTreeSet::new();
+        let mut live_lowercase_dirs = BTreeMap::new();
+        let mut changed = false;
+        let mut symbols_dirty = false;
+        let mut parser = Parser::new();
+
+        for item in walker {
+            let Ok(entry) = item else { continue };
+            let abs = entry.path();
+            let Ok(rel) = abs.strip_prefix(&self.root) else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let norm = normalize_rel(rel);
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                live_lowercase_dirs.insert(norm.to_ascii_lowercase(), norm.clone());
+                live_dirs.insert(norm);
+                continue;
+            }
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            if config.is_path_ignored(&norm) {
+                continue;
+            }
+
+            record_parent_dirs(&norm, &mut live_dirs, &mut live_lowercase_dirs);
+            seen_files.insert(norm.clone());
+
+            let meta_fs = match std::fs::metadata(abs) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let len = meta_fs.len();
+            let mtime = meta_fs.modified().ok();
+            let language = Lang::from_path(abs);
+
+            if let Some(prev) = self.files.get_mut(&norm) {
+                let not_racy = mtime.zip(racy_cutoff).is_some_and(|(m, cutoff)| m < cutoff);
+                if prev.len == len && prev.mtime == mtime && not_racy {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(abs) else {
+                    continue;
+                };
+                let content_hash = *blake3::hash(&bytes).as_bytes();
+                if prev.content_hash == content_hash {
+                    prev.len = len;
+                    prev.mtime = mtime;
+                    continue;
+                }
+                prev.len = len;
+                prev.mtime = mtime;
+                prev.line_count = count_lines(&bytes);
+                prev.language = language;
+                prev.content_hash = content_hash;
+                if let Some(lang) = language
+                    && let Ok(text) = std::str::from_utf8(&bytes)
+                {
+                    let entries = extract_symbols(&mut parser, lang, Path::new(&norm), text);
+                    if entries.is_empty() {
+                        if self.symbols_by_file.remove(&norm).is_some() {
+                            symbols_dirty = true;
+                        }
+                    } else {
+                        self.symbols_by_file.insert(norm.clone(), entries);
+                        symbols_dirty = true;
+                    }
+                } else if self.symbols_by_file.remove(&norm).is_some() {
+                    symbols_dirty = true;
+                }
+                changed = true;
+                continue;
+            }
+
+            let Ok(bytes) = std::fs::read(abs) else {
+                continue;
+            };
+            let content_hash = *blake3::hash(&bytes).as_bytes();
+            let line_count = count_lines(&bytes);
+            if let Some(lang) = language
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
+                let entries = extract_symbols(&mut parser, lang, Path::new(&norm), text);
+                if !entries.is_empty() {
+                    self.symbols_by_file.insert(norm.clone(), entries);
+                    symbols_dirty = true;
+                }
+            }
+            self.lowercase_files
+                .insert(norm.to_ascii_lowercase(), norm.clone());
+            self.files.insert(
+                norm.clone(),
+                FileMeta {
+                    path: PathBuf::from(&norm),
+                    line_count,
+                    language,
+                    len,
+                    mtime,
+                    content_hash,
+                },
+            );
+            changed = true;
+        }
+
+        let removed: Vec<String> = self
+            .files
+            .keys()
+            .filter(|k| !seen_files.contains(*k))
+            .cloned()
+            .collect();
+        for key in removed {
+            self.files.remove(&key);
+            self.lowercase_files.remove(&key.to_ascii_lowercase());
+            if self.symbols_by_file.remove(&key).is_some() {
+                symbols_dirty = true;
+            }
+            changed = true;
+        }
+        if self.dirs != live_dirs {
+            self.dirs = live_dirs;
+            self.lowercase_dirs = live_lowercase_dirs;
+            changed = true;
+        }
+        if symbols_dirty {
+            self.symbols_by_name = build_symbols_by_name(&self.symbols_by_file);
+        }
+        self.last_refresh = scan_started;
+        Ok(changed)
     }
 
     /// Resolves a relative repository path (including `.` / `..` segments and
@@ -418,6 +614,27 @@ impl RepoIndex {
         }
         Vec::new()
     }
+}
+
+fn build_symbols_by_name(
+    symbols_by_file: &BTreeMap<String, Vec<SymbolEntry>>,
+) -> BTreeMap<String, Vec<SymbolEntry>> {
+    let mut symbols_by_name: BTreeMap<String, Vec<SymbolEntry>> = BTreeMap::new();
+    for entries in symbols_by_file.values() {
+        for sym in entries {
+            symbols_by_name
+                .entry(sym.name.clone())
+                .or_default()
+                .push(sym.clone());
+            if sym.qualified != sym.name {
+                symbols_by_name
+                    .entry(sym.qualified.clone())
+                    .or_default()
+                    .push(sym.clone());
+            }
+        }
+    }
+    symbols_by_name
 }
 
 fn rust_file_module_path(file: &Path) -> String {
@@ -1101,5 +1318,41 @@ class Lock:
         );
         assert_eq!(expand_pipe_ext_shorthand("cat.py|grep"), None);
         assert_eq!(expand_pipe_ext_shorthand("scenes/map.gd"), None);
+    }
+
+    #[test]
+    fn build_with_config_ignores_paths_and_refresh_detects_same_len_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("examples")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("examples/demo.rs"),
+            "pub fn ignored_fn() {}\n",
+        )
+        .unwrap();
+
+        let cfg = Config {
+            ignore_paths: vec!["examples/**".into()],
+            ..Config::default()
+        };
+        let mut idx = RepoIndex::build_with_config(dir.path(), &cfg).unwrap();
+        assert!(!idx.files.contains_key("examples/demo.rs"));
+        assert!(idx.find_symbol("ignored_fn", None).is_empty());
+        assert!(!idx.find_symbol("alpha", None).is_empty());
+
+        // Same byte length edit immediately after build must still be caught by refresh().
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn betax() {}\n").unwrap();
+        assert!(idx.refresh(&cfg).unwrap());
+        assert!(idx.find_symbol("alpha", None).is_empty());
+        assert!(!idx.find_symbol("betax", None).is_empty());
+
+        // Adding a file and removing it are also reflected.
+        std::fs::write(dir.path().join("src/extra.rs"), "pub fn gamma() {}\n").unwrap();
+        assert!(idx.refresh(&cfg).unwrap());
+        assert!(!idx.find_symbol("gamma", None).is_empty());
+        std::fs::remove_file(dir.path().join("src/extra.rs")).unwrap();
+        assert!(idx.refresh(&cfg).unwrap());
+        assert!(idx.find_symbol("gamma", None).is_empty());
     }
 }

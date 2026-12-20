@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,6 +8,7 @@ use anyhow::{Context, Result};
 
 use crate::config::Config;
 use crate::model::{CheckKind, Diagnostic, Report, Severity};
+use crate::verify::resolve_program;
 
 /// Parsed hunk edits and untracked additions from Git.
 #[derive(Debug, Default, Clone)]
@@ -59,6 +61,18 @@ pub fn check_diff_with_config(root: &Path, config: &Config) -> Result<Report> {
             Ok(n) => skipped_untouched += n,
             Err(tool) => unavailable.push(tool),
         }
+    }
+    if config.formatters.gofmt {
+        match check_gofmt_on_changed(root, &summary, &mut diagnostics) {
+            Ok(n) => skipped_untouched += n,
+            Err(tool) => unavailable.push(tool),
+        }
+    }
+    if config.formatters.clang_format {
+        skipped_untouched += check_clang_format_on_changed(root, &summary, &mut diagnostics);
+    }
+    if config.formatters.prettier {
+        skipped_untouched += check_prettier_on_changed(root, &summary, &mut diagnostics);
     }
 
     let diagnostics = config.filter_diagnostics(diagnostics);
@@ -121,14 +135,14 @@ pub fn collect_git_changes(root: &Path) -> Result<DiffSummary> {
     }
 
     let status = Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "-uall"])
         .current_dir(root)
         .output()
-        .context("running git status --porcelain")?;
+        .context("running git status --porcelain -uall")?;
     if status.status.success() {
         for line in String::from_utf8_lossy(&status.stdout).lines() {
             if let Some(raw) = line.strip_prefix("?? ") {
-                let norm = raw.trim().trim_matches('"').replace('\\', "/");
+                let norm = unquote_git_path(raw.trim()).replace('\\', "/");
                 if norm.is_empty() || norm.starts_with(".ctxproof/") {
                     continue;
                 }
@@ -149,19 +163,77 @@ pub fn collect_git_changes(root: &Path) -> Result<DiffSummary> {
     Ok(out)
 }
 
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
+        return trimmed.to_owned();
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                a @ b'0'..=b'3'
+                    if i + 3 < bytes.len()
+                        && (b'0'..=b'7').contains(&bytes[i + 2])
+                        && (b'0'..=b'7').contains(&bytes[i + 3]) =>
+                {
+                    let val = (a - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
+                    out.push(val);
+                    i += 4;
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Parses `git diff -U0` output into per-file changed line ranges and added lines.
 pub fn parse_unified_diff(diff: &str, out: &mut DiffSummary) {
     let mut current_file: Option<String> = None;
     let mut next_new_line = 0usize;
 
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            let norm = rest.trim().replace('\\', "/");
-            current_file = Some(norm);
-            continue;
-        }
-        if line.starts_with("+++ /dev/null") {
-            current_file = None;
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let unquoted = unquote_git_path(rest.trim());
+            if unquoted == "/dev/null" {
+                current_file = None;
+            } else {
+                let norm = unquoted
+                    .strip_prefix("b/")
+                    .unwrap_or(&unquoted)
+                    .replace('\\', "/");
+                current_file = Some(norm);
+            }
             continue;
         }
         if line.starts_with("@@ ")
@@ -284,16 +356,30 @@ fn detect_secret_token(line: &str) -> Option<&'static str> {
     }
     for (prefix, min_len, label) in [
         ("ghp_", 20, "GitHub personal access token"),
+        ("gho_", 20, "GitHub OAuth token"),
+        ("ghu_", 20, "GitHub user-to-server token"),
+        ("ghs_", 20, "GitHub server-to-server token"),
+        ("ghr_", 20, "GitHub refresh token"),
         ("github_pat_", 24, "GitHub fine-grained token"),
+        ("glpat-", 20, "GitLab personal access token"),
         ("AKIA", 20, "AWS access key ID"),
+        ("ASIA", 20, "AWS temporary access key ID"),
         ("AIzaSy", 30, "Google API key"),
         ("sk-proj-", 24, "OpenAI project API key"),
         ("sk-ant-", 24, "Anthropic API key"),
+        ("sk_live_", 24, "Stripe live secret key"),
+        ("rk_live_", 24, "Stripe live restricted key"),
+        ("xoxb-", 24, "Slack bot token"),
+        ("xoxp-", 24, "Slack user token"),
+        ("xoxa-", 24, "Slack app token"),
+        ("xoxr-", 24, "Slack refresh token"),
+        ("xoxs-", 24, "Slack session token"),
+        ("SG.", 40, "SendGrid API key"),
     ] {
         if let Some(pos) = line.find(prefix) {
             let token: String = line[pos..]
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
                 .collect();
             if token.len() >= min_len {
                 return Some(label);
@@ -338,15 +424,43 @@ fn check_rustfmt_on_changed(
     for rel in &rust_files {
         cmd.arg(rel);
     }
-    let output = cmd.output().map_err(|_| "rustfmt")?;
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err("rustfmt"),
+        Err(e) => {
+            diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                CheckKind::ProcessError,
+                None,
+                None,
+                format!("failed to execute `rustfmt`: {e}"),
+            ));
+            return Ok(0);
+        }
+    };
     if output.status.success() {
         return Ok(0);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if stdout.trim().is_empty() && stderr.contains("not installed") {
-        return Err("rustfmt");
+    if stdout.trim().is_empty() {
+        if stderr.contains("not installed") {
+            return Err("rustfmt");
+        }
+        let msg = stderr.trim();
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            CheckKind::ProcessError,
+            None,
+            None,
+            if msg.is_empty() {
+                "rustfmt failed with non-zero exit status".to_owned()
+            } else {
+                format!("rustfmt failed: {msg}")
+            },
+        ));
+        return Ok(0);
     }
     let hunks = parse_rustfmt_diffs(&stdout, root);
     let hint = format!("run `rustfmt --edition {edition} <file>` or format only edited lines");
@@ -369,19 +483,45 @@ fn check_ruff_on_changed(
         return Ok(0);
     }
 
-    let mut cmd = Command::new("ruff");
+    let mut cmd = Command::new(resolve_program("ruff"));
     cmd.args(["format", "--diff"]).current_dir(root);
     for rel in &py_files {
         cmd.arg(rel);
     }
-    let output = cmd.output().map_err(|_| "ruff")?;
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err("ruff"),
+        Err(e) => {
+            diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                CheckKind::ProcessError,
+                None,
+                None,
+                format!("failed to execute `ruff`: {e}"),
+            ));
+            return Ok(0);
+        }
+    };
     if output.status.success() {
         return Ok(0);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if stdout.trim().is_empty() {
-        return Err("ruff");
+        let msg = stderr.trim();
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            CheckKind::ProcessError,
+            None,
+            None,
+            if msg.is_empty() {
+                "ruff format failed with non-zero exit status".to_owned()
+            } else {
+                format!("ruff format failed: {msg}")
+            },
+        ));
+        return Ok(0);
     }
     let hunks = parse_unified_formatter_hunks(&stdout, root);
     Ok(filter_formatter_hunks(
@@ -391,6 +531,234 @@ fn check_ruff_on_changed(
         "format edited Python lines cleanly without touching unrelated code",
         diagnostics,
     ))
+}
+
+fn check_gofmt_on_changed(
+    root: &Path,
+    summary: &DiffSummary,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> std::result::Result<usize, &'static str> {
+    let go_files = collect_changed_by_ext(summary, ".go");
+    if go_files.is_empty() {
+        return Ok(0);
+    }
+    let mut cmd = Command::new(resolve_program("gofmt"));
+    cmd.arg("-d").current_dir(root);
+    for rel in &go_files {
+        cmd.arg(rel);
+    }
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err("gofmt"),
+        Err(e) => {
+            diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                CheckKind::ProcessError,
+                None,
+                None,
+                format!("failed to execute `gofmt`: {e}"),
+            ));
+            return Ok(0);
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stdout.trim().is_empty() {
+        if !output.status.success() {
+            let msg = stderr.trim();
+            diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                CheckKind::ProcessError,
+                None,
+                None,
+                if msg.is_empty() {
+                    "gofmt failed with non-zero exit status".to_owned()
+                } else {
+                    format!("gofmt failed: {msg}")
+                },
+            ));
+        }
+        return Ok(0);
+    }
+    let hunks = parse_unified_formatter_hunks(&stdout, root);
+    Ok(filter_formatter_hunks(
+        "gofmt",
+        hunks,
+        summary,
+        "run `gofmt -w <file>` or format edited Go lines cleanly",
+        diagnostics,
+    ))
+}
+
+fn check_clang_format_on_changed(
+    root: &Path,
+    summary: &DiffSummary,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> usize {
+    if !root.join(".clang-format").is_file() && !root.join("_clang-format").is_file() {
+        return 0;
+    }
+    let mut files = Vec::new();
+    for ext in [".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"] {
+        files.extend(collect_changed_by_ext(summary, ext));
+    }
+    if files.is_empty() {
+        return 0;
+    }
+    let bin = resolve_program("clang-format");
+    let mut skipped = 0usize;
+    for rel in files {
+        let output = match Command::new(&bin).arg(&rel).current_dir(root).output() {
+            Ok(o) if o.status.success() => o,
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                if !err.trim().is_empty() {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        CheckKind::ProcessError,
+                        Some(PathBuf::from(&rel)),
+                        None,
+                        format!("clang-format failed: {}", err.trim()),
+                    ));
+                }
+                continue;
+            }
+            Err(_) => return skipped,
+        };
+        if let Ok(hunks) = diff_formatted_bytes(root, &rel, &output.stdout) {
+            skipped += filter_formatter_hunks(
+                "clang-format",
+                hunks,
+                summary,
+                "format edited C/C++ lines with clang-format",
+                diagnostics,
+            );
+        }
+    }
+    skipped
+}
+
+fn check_prettier_on_changed(
+    root: &Path,
+    summary: &DiffSummary,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> usize {
+    const PRETTIER_CONFIGS: &[&str] = &[
+        ".prettierrc",
+        ".prettierrc.json",
+        ".prettierrc.yml",
+        ".prettierrc.yaml",
+        ".prettierrc.js",
+        ".prettierrc.cjs",
+        ".prettierrc.mjs",
+        "prettier.config.js",
+        "prettier.config.cjs",
+        "prettier.config.mjs",
+    ];
+    if !PRETTIER_CONFIGS.iter().any(|p| root.join(p).is_file()) {
+        return 0;
+    }
+    let mut files = Vec::new();
+    for ext in [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"] {
+        files.extend(collect_changed_by_ext(summary, ext));
+    }
+    if files.is_empty() {
+        return 0;
+    }
+    let bin = resolve_program("prettier");
+    let mut skipped = 0usize;
+    for rel in files {
+        let output = match Command::new(&bin)
+            .args(["--stdin-filepath", &rel])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .current_dir(root)
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Ok(bytes) = std::fs::read(root.join(&rel))
+                    && let Some(mut stdin) = child.stdin.take()
+                {
+                    let _ = stdin.write_all(&bytes);
+                }
+                child.wait_with_output()
+            }) {
+            Ok(o) if o.status.success() => o,
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                if !err.trim().is_empty() {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        CheckKind::ProcessError,
+                        Some(PathBuf::from(&rel)),
+                        None,
+                        format!("prettier failed: {}", err.trim()),
+                    ));
+                }
+                continue;
+            }
+            Err(_) => return skipped,
+        };
+        if let Ok(hunks) = diff_formatted_bytes(root, &rel, &output.stdout) {
+            skipped += filter_formatter_hunks(
+                "prettier",
+                hunks,
+                summary,
+                "format edited lines with prettier",
+                diagnostics,
+            );
+        }
+    }
+    skipped
+}
+
+fn diff_formatted_bytes(
+    root: &Path,
+    rel: &str,
+    formatted: &[u8],
+) -> Result<Vec<(String, usize, usize)>> {
+    let orig_path = root.join(rel);
+    let orig_bytes = std::fs::read(&orig_path)?;
+    if orig_bytes == formatted {
+        return Ok(Vec::new());
+    }
+    let tmp_name = format!(
+        "ctxproof-fmt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = std::env::temp_dir().join(tmp_name);
+    std::fs::write(&tmp_path, formatted)?;
+    let out = Command::new("git")
+        .args([
+            "--no-pager",
+            "diff",
+            "--no-index",
+            "--no-color",
+            "-U0",
+            "--",
+        ])
+        .arg(&orig_path)
+        .arg(&tmp_path)
+        .output();
+    let _ = std::fs::remove_file(&tmp_path);
+    let out = out?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut hunks = Vec::new();
+    for raw in stdout.lines() {
+        let stripped = strip_ansi(raw);
+        if stripped.starts_with("@@ ")
+            && let Some((start, count)) = parse_old_hunk_span(&stripped)
+        {
+            let end = start + count.saturating_sub(1);
+            hunks.push((rel.to_owned(), start.max(1), end.max(start.max(1))));
+        }
+    }
+    Ok(hunks)
 }
 
 fn filter_formatter_hunks(
@@ -699,5 +1067,97 @@ mod tests {
             "--- src/app.py\n+++ src/app.py\n@@ -12,3 +12,3 @@\n def f():\n-    x=1\n+    x = 1\n";
         let py_hunks = parse_unified_formatter_hunks(ruff_diff, root);
         assert_eq!(py_hunks, vec![("src/app.py".into(), 12, 14)]);
+    }
+
+    #[test]
+    fn scans_files_inside_new_untracked_directories_and_expanded_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for args in [
+            &["init"][..],
+            &["config", "--local", "user.name", "Test"][..],
+            &["config", "--local", "user.email", "t@example.com"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let nested = root.join("new_dir/sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let fake_stripe = format!("{}{}", "sk_live_", "1234567890abcdef12345678");
+        let fake_dbg = format!("{}{}", "console.", "log(k);");
+        std::fs::write(
+            nested.join("leak.js"),
+            format!("const k = \"{fake_stripe}\";\n{fake_dbg}\n"),
+        )
+        .unwrap();
+
+        let report = check_diff(root).unwrap();
+        assert!(!report.ok);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == CheckKind::SecretLeak
+                    && d.file.as_deref() == Some(Path::new("new_dir/sub/leak.js"))),
+            "{}",
+            report.render_text()
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == CheckKind::LeftoverDebug),
+            "{}",
+            report.render_text()
+        );
+    }
+
+    #[test]
+    fn unquotes_git_c_quoted_paths() {
+        assert_eq!(
+            unquote_git_path("\"src/hello world.rs\""),
+            "src/hello world.rs"
+        );
+        assert_eq!(
+            unquote_git_path("\"docs/caf\\303\\251.md\""),
+            "docs/café.md"
+        );
+    }
+
+    #[test]
+    fn detects_additional_secret_prefixes() {
+        for (prefix, suffix) in [
+            ("gho_", "abcdefghijklmnopqrst1234"),
+            ("xoxb-", "1234567890-1234567890-abc"),
+            ("sk_live_", "abcdefghijklmnopqrst1234"),
+            ("glpat-", "abcdefghijklmnopqrst1234"),
+        ] {
+            let tok = format!("{prefix}{suffix}");
+            assert!(detect_secret_token(&tok).is_some(), "missed {prefix}");
+        }
     }
 }

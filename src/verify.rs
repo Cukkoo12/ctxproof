@@ -1,17 +1,22 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 
+use crate::config::Config;
 use crate::model::{CheckKind, Diagnostic, Report, Severity};
 use crate::symbols::{ProjectKindFlags, normalize_rel, should_skip_dir};
 
 const RECEIPT_DIR: &str = ".ctxproof";
 const RECEIPT_FILE: &str = "receipts.json";
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const STREAM_BUF_SIZE: usize = 64 * 1024;
 
 /// Stored verification proof tied to the repository's exact file-tree fingerprint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,35 +64,82 @@ pub fn compute_tree_fingerprint(root: &Path) -> Result<String> {
     paths.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
     for (rel, abs) in paths {
-        let Ok(bytes) = std::fs::read(&abs) else {
+        let Ok(mut file) = std::fs::File::open(&abs) else {
             continue;
         };
+        let mut file_hasher = blake3::Hasher::new();
+        let mut total_len = 0u64;
+        let mut read_ok = true;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_len += n as u64;
+                    file_hasher.update(&buf[..n]);
+                }
+                Err(_) => {
+                    read_ok = false;
+                    break;
+                }
+            }
+        }
+        if !read_ok {
+            continue;
+        }
         hasher.update(rel.as_bytes());
         hasher.update(&[0]);
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(blake3::hash(&bytes).as_bytes());
+        hasher.update(&total_len.to_le_bytes());
+        hasher.update(file_hasher.finalize().as_bytes());
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Runs a verification command, distills noisy stdout/stderr for AI context,
-/// and records a freshness receipt under `.ctxproof/receipts.json`.
+/// Runs a verification command using `.ctxproof.toml` timeout/output limits,
+/// distills noisy stdout/stderr for AI context, and records a freshness receipt.
 pub fn run_verified(root: &Path, command: &[String]) -> Result<(Report, VerificationReceipt)> {
+    let config = Config::load(root).unwrap_or_default();
+    let timeout =
+        (config.verify.timeout_secs > 0).then(|| Duration::from_secs(config.verify.timeout_secs));
+    let max_bytes = if config.verify.max_output_bytes == 0 {
+        DEFAULT_MAX_OUTPUT_BYTES
+    } else {
+        config.verify.max_output_bytes
+    };
+    run_verified_with_options(root, command, timeout, max_bytes)
+}
+
+/// Runs a verification command with explicit timeout and per-stream output cap.
+pub fn run_verified_with_options(
+    root: &Path,
+    command: &[String],
+    timeout: Option<Duration>,
+    max_output_bytes: usize,
+) -> Result<(Report, VerificationReceipt)> {
     anyhow::ensure!(!command.is_empty(), "command cannot be empty");
 
     let start = Instant::now();
-    let output = spawn_command(root, command)
-        .with_context(|| format!("executing verification command `{}`", command.join(" ")))?;
+    let (exit_code, ok, timed_out, stdout_bytes, stdout_trunc, stderr_bytes, stderr_trunc) =
+        spawn_command_with_limits(root, command, timeout, max_output_bytes)
+            .with_context(|| format!("executing verification command `{}`", command.join(" ")))?;
     let duration_ms = start.elapsed().as_millis() as u64;
-    let exit_code = output.status.code().unwrap_or(-1);
-    let ok = output.status.success();
 
-    let combined = format!(
+    let mut combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&stdout_bytes),
+        String::from_utf8_lossy(&stderr_bytes)
     );
+    if stdout_trunc || stderr_trunc {
+        combined.push_str(&format!(
+            "\n[output truncated at {max_output_bytes} bytes per stream]"
+        ));
+    }
+    if timed_out {
+        let secs = timeout.map_or(0.0, |d| d.as_secs_f64());
+        combined.push_str(&format!("\nerror: command timed out after {secs:.2}s"));
+    }
+
     let compact_output = distill_command_output(&combined, ok, 40);
     let fingerprint = compute_tree_fingerprint(root)?;
     let unix_seconds = SystemTime::now()
@@ -108,18 +160,21 @@ pub fn run_verified(root: &Path, command: &[String]) -> Result<(Report, Verifica
 
     let mut diagnostics = Vec::new();
     if !ok {
-        diagnostics.push(
-            Diagnostic::new(
-                Severity::Error,
-                CheckKind::ProcessError,
-                None,
-                None,
-                format!(
-                    "command `{}` exited with code {exit_code}:\n{compact_output}",
-                    command.join(" ")
-                ),
+        let reason = if timed_out {
+            format!(
+                "command `{}` timed out after {:.2}s:\n{compact_output}",
+                command.join(" "),
+                timeout.map_or(0.0, |d| d.as_secs_f64())
             )
-            .with_suggestion("fix the reported errors and re-run `ctxproof verify`"),
+        } else {
+            format!(
+                "command `{}` exited with code {exit_code}:\n{compact_output}",
+                command.join(" ")
+            )
+        };
+        diagnostics.push(
+            Diagnostic::new(Severity::Error, CheckKind::ProcessError, None, None, reason)
+                .with_suggestion("fix the reported errors and re-run `ctxproof verify`"),
         );
     }
     let summary = if ok {
@@ -127,6 +182,8 @@ pub fn run_verified(root: &Path, command: &[String]) -> Result<(Report, Verifica
             "`{}` passed in {duration_ms} ms (receipt recorded)",
             command.join(" ")
         )
+    } else if timed_out {
+        format!("`{}` timed out", command.join(" "))
     } else {
         format!("`{}` failed with exit code {exit_code}", command.join(" "))
     };
@@ -136,25 +193,149 @@ pub fn run_verified(root: &Path, command: &[String]) -> Result<(Report, Verifica
     ))
 }
 
-fn spawn_command(root: &Path, command: &[String]) -> std::io::Result<std::process::Output> {
-    if command.len() == 1 && command[0].contains(' ') {
+#[allow(clippy::type_complexity)]
+fn spawn_command_with_limits(
+    root: &Path,
+    command: &[String],
+    timeout: Option<Duration>,
+    max_output_bytes: usize,
+) -> std::io::Result<(i32, bool, bool, Vec<u8>, bool, Vec<u8>, bool)> {
+    let mut cmd = if command.len() == 1 && command[0].contains(' ') {
         if cfg!(windows) {
-            Command::new("cmd")
-                .args(["/C", &command[0]])
-                .current_dir(root)
-                .output()
+            let mut c = Command::new("cmd");
+            c.args(["/C", &command[0]]);
+            c
         } else {
-            Command::new("sh")
-                .args(["-c", &command[0]])
-                .current_dir(root)
-                .output()
+            let mut c = Command::new("sh");
+            c.args(["-c", &command[0]]);
+            c
         }
     } else {
-        Command::new(&command[0])
-            .args(&command[1..])
-            .current_dir(root)
-            .output()
+        let program = resolve_program(&command[0]);
+        let mut c = Command::new(program);
+        c.args(&command[1..]);
+        c
+    };
+
+    let mut child = cmd
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let cap = max_output_bytes;
+    let out_handle = std::thread::spawn(move || match stdout_pipe {
+        Some(r) => read_capped(r, cap),
+        None => (Vec::new(), false),
+    });
+    let err_handle = std::thread::spawn(move || match stderr_pipe {
+        Some(r) => read_capped(r, cap),
+        None => (Vec::new(), false),
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Some(limit) = timeout
+            && start.elapsed() >= limit
+        {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let (stdout_bytes, stdout_trunc) = out_handle.join().unwrap_or_default();
+    let (stderr_bytes, stderr_trunc) = err_handle.join().unwrap_or_default();
+    let exit_code = if timed_out {
+        -1
+    } else {
+        status.code().unwrap_or(-1)
+    };
+    let ok = !timed_out && status.success();
+    Ok((
+        exit_code,
+        ok,
+        timed_out,
+        stdout_bytes,
+        stdout_trunc,
+        stderr_bytes,
+        stderr_trunc,
+    ))
+}
+
+fn read_capped<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < cap {
+                    let take = (cap - captured.len()).min(n);
+                    captured.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
     }
+    (captured, truncated)
+}
+
+/// Resolves bare executable names on Windows via `PATHEXT` so `.cmd`/`.bat` shims
+/// (such as `npm`, `pnpm`, `yarn`, `prettier`) execute cleanly without `CreateProcess` errors.
+pub(crate) fn resolve_program(program: &str) -> OsString {
+    if cfg!(windows) {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        if let Some(found) = resolve_program_in_path(program, &path_var, &pathext) {
+            return found.into_os_string();
+        }
+    }
+    OsString::from(program)
+}
+
+fn resolve_program_in_path(
+    program: &str,
+    path_var: &std::ffi::OsStr,
+    pathext: &str,
+) -> Option<PathBuf> {
+    if program.contains(['/', '\\', ':']) || Path::new(program).extension().is_some() {
+        return None;
+    }
+    let exts: Vec<&str> = pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for dir in std::env::split_paths(path_var) {
+        for ext in &exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let lower = dir.join(format!("{program}{}", ext.to_ascii_lowercase()));
+            if lower.is_file() {
+                return Some(lower);
+            }
+        }
+        let exact = dir.join(program);
+        if exact.is_file() {
+            return Some(exact);
+        }
+    }
+    None
 }
 
 /// Checks whether stored receipts match the current repository fingerprint.
@@ -237,7 +418,7 @@ fn load_store(root: &Path) -> Result<ReceiptStore> {
     }
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("reading receipts from {}", path.display()))?;
-    Ok(serde_json::from_str(&text).unwrap_or_default())
+    serde_json::from_str(&text).with_context(|| format!("parsing receipts from {}", path.display()))
 }
 
 fn save_receipt(root: &Path, receipt: &VerificationReceipt) -> Result<()> {
@@ -301,5 +482,89 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored
         assert!(distilled.contains("panicked at src/lib.rs:42:5"));
         assert!(distilled.contains("left: 1"));
         assert!(distilled.contains("test result: FAILED"));
+    }
+
+    #[test]
+    fn corrupt_receipts_json_returns_error_instead_of_silent_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc_dir = dir.path().join(RECEIPT_DIR);
+        std::fs::create_dir_all(&rc_dir).unwrap();
+        let rc_file = rc_dir.join(RECEIPT_FILE);
+        std::fs::write(&rc_file, "{ not valid json").unwrap();
+
+        let err = inspect_receipts(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("parsing receipts"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(&rc_file).unwrap(),
+            "{ not valid json"
+        );
+    }
+
+    #[test]
+    fn enforces_timeout_and_output_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow_cmd = if cfg!(windows) {
+            vec![
+                "powershell".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 5".into(),
+            ]
+        } else {
+            vec!["sleep".into(), "5".into()]
+        };
+        let (report, receipt) = run_verified_with_options(
+            dir.path(),
+            &slow_cmd,
+            Some(Duration::from_millis(250)),
+            1024,
+        )
+        .unwrap();
+        assert!(!report.ok);
+        assert!(!receipt.ok);
+        assert!(
+            report.summary.contains("timed out") || report.render_text().contains("timed out"),
+            "{}",
+            report.render_text()
+        );
+
+        let noisy_cmd = if cfg!(windows) {
+            vec![
+                "cmd".into(),
+                "/C".into(),
+                "for /L %i in (1,1,50) do @echo 0123456789abcdef".into(),
+            ]
+        } else {
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "for i in $(seq 1 50); do echo 0123456789abcdef; done".into(),
+            ]
+        };
+        let (cap_report, cap_receipt) =
+            run_verified_with_options(dir.path(), &noisy_cmd, Some(Duration::from_secs(5)), 64)
+                .unwrap();
+        assert!(cap_report.ok);
+        assert!(
+            cap_receipt.compact_output.contains("truncated"),
+            "{}",
+            cap_receipt.compact_output
+        );
+    }
+
+    #[test]
+    fn resolves_windows_cmd_shim_in_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("fakepm.cmd");
+        std::fs::write(&shim, "@echo ok\r\n").unwrap();
+        let path_var = std::env::join_paths([dir.path()]).unwrap();
+        let resolved = resolve_program_in_path("fakepm", &path_var, ".COM;.EXE;.BAT;.CMD")
+            .expect("should resolve .cmd shim");
+        assert!(
+            resolved
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&shim.to_string_lossy()),
+            "resolved={resolved:?}, expected={shim:?}"
+        );
     }
 }

@@ -33,9 +33,10 @@ pub fn check_claims_with_config(
     for (idx, line) in claim_text.lines().enumerate() {
         let line_no = idx + 1;
         let linked_files =
-            check_markdown_targets(index, line_no, line, &mut diagnostics, &mut seen);
+            check_markdown_targets(index, config, line_no, line, &mut diagnostics, &mut seen);
         check_backtick_claims(
             index,
+            config,
             line_no,
             line,
             &linked_files,
@@ -66,6 +67,7 @@ pub fn check_claims_with_config(
 
 fn check_markdown_targets(
     index: &RepoIndex,
+    config: &Config,
     line_no: usize,
     line: &str,
     diagnostics: &mut Vec<Diagnostic>,
@@ -101,7 +103,7 @@ fn check_markdown_targets(
                             indexed_files.push(norm);
                         }
                     }
-                    validate_repo_target(index, line_no, &rel, diagnostics, seen);
+                    validate_repo_target(index, config, line_no, &rel, diagnostics, seen);
                 }
                 i = j + 1;
                 continue;
@@ -114,6 +116,7 @@ fn check_markdown_targets(
 
 fn check_backtick_claims(
     index: &RepoIndex,
+    config: &Config,
     line_no: usize,
     line: &str,
     linked_files: &[String],
@@ -144,7 +147,7 @@ fn check_backtick_claims(
                     line_files.push(norm);
                 }
             }
-            validate_repo_target(index, line_no, &rel, diagnostics, seen);
+            validate_repo_target(index, config, line_no, &rel, diagnostics, seen);
         }
     }
 
@@ -241,42 +244,195 @@ fn check_claimed_receipts(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<()> {
     let receipts = inspect_receipts(&index.root)?;
-    if receipts.is_empty() {
-        return Ok(());
-    }
+    let mut seen_cmds = BTreeSet::new();
 
-    for (receipt, fresh) in receipts {
-        let cmd_str = receipt.command.join(" ");
-        if !claim_text.contains(&cmd_str) {
+    for (idx, line) in claim_text.lines().enumerate() {
+        let line_no = idx + 1;
+        let lower_line = line.to_ascii_lowercase();
+        let negated_or_failed = line_is_negated_or_failure(&lower_line);
+        let mut line_matched_receipt = false;
+
+        for (receipt, fresh) in &receipts {
+            let cmd_str = receipt.command.join(" ");
+            if !line.contains(&cmd_str) {
+                continue;
+            }
+            line_matched_receipt = true;
+            if negated_or_failed {
+                continue;
+            }
+            if !seen_cmds.insert(cmd_str.clone()) {
+                continue;
+            }
+            if !receipt.ok {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    CheckKind::UnverifiedClaim,
+                    None,
+                    Some(line_no),
+                    format!(
+                        "claims text cites `{cmd_str}`, whose latest recorded run FAILED (exit {})",
+                        receipt.exit_code
+                    ),
+                ));
+            } else if !fresh {
+                diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        CheckKind::StaleReceipt,
+                        None,
+                        Some(line_no),
+                        format!(
+                            "claims text cites `{cmd_str}`, but repository files changed after that receipt was recorded"
+                        ),
+                    )
+                    .with_suggestion(format!("re-run `ctxproof verify -- {cmd_str}`")),
+                );
+            }
+        }
+
+        if negated_or_failed {
             continue;
         }
-        if !receipt.ok {
-            diagnostics.push(Diagnostic::new(
-                Severity::Error,
-                CheckKind::UnverifiedClaim,
-                None,
-                None,
-                format!(
-                    "claims text cites `{cmd_str}`, whose latest recorded run FAILED (exit {})",
-                    receipt.exit_code
-                ),
-            ));
-        } else if !fresh {
-            diagnostics.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    CheckKind::StaleReceipt,
-                    None,
-                    None,
-                    format!(
-                        "claims text cites `{cmd_str}`, but repository files changed after that receipt was recorded"
+
+        // Catch backticked verification commands claimed as passing/run when no receipt exists.
+        if line_asserts_pass(&lower_line) {
+            let mut rest = line;
+            while let Some(start) = rest.find('`') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('`') else { break };
+                let token = after[..end].trim();
+                rest = &after[end + 1..];
+                if !looks_like_verification_command(token) {
+                    continue;
+                }
+                let has_receipt = receipts.iter().any(|(r, _)| r.command.join(" ") == token);
+                if !has_receipt && seen_cmds.insert(format!("unrec:{token}")) {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            CheckKind::UnverifiedClaim,
+                            None,
+                            Some(line_no),
+                            format!(
+                                "claims text asserts `{token}` passed/ran, but no verification receipt is recorded for it"
+                            ),
+                        )
+                        .with_suggestion(format!("run `ctxproof verify -- {token}`")),
+                    );
+                    line_matched_receipt = true;
+                }
+            }
+        }
+
+        // Catch generic "all tests passed" / "all checks passed" claims with no fresh passing receipt.
+        if line_has_generic_pass_claim(&lower_line) && !line_matched_receipt {
+            let has_fresh_pass = receipts.iter().any(|(r, fresh)| r.ok && *fresh);
+            if !has_fresh_pass && seen_cmds.insert("generic:pass".to_owned()) {
+                let msg = if receipts.is_empty() {
+                    "claims text asserts tests/checks passed, but no verification receipts are recorded"
+                } else {
+                    "claims text asserts tests/checks passed, but no fresh passing verification receipt exists"
+                };
+                diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        CheckKind::UnverifiedClaim,
+                        None,
+                        Some(line_no),
+                        msg,
+                    )
+                    .with_suggestion(
+                        "run your test/check suite through `ctxproof verify -- <cmd>`",
                     ),
-                )
-                .with_suggestion(format!("re-run `ctxproof verify -- {cmd_str}`")),
-            );
+                );
+            }
         }
     }
     Ok(())
+}
+
+fn line_is_negated_or_failure(lower: &str) -> bool {
+    [
+        "did not run",
+        "didn't run",
+        "have not run",
+        "haven't run",
+        "has not run",
+        "hasn't run",
+        "not run",
+        "never ran",
+        "without running",
+        "could not run",
+        "couldn't run",
+        "unable to run",
+        "skipped running",
+        "failed",
+        "failing",
+        "did not pass",
+        "didn't pass",
+        "not passing",
+        "çalıştırmadım",
+        "koşmadım",
+        "çalışmadı",
+        "başarısız",
+        "geçmedi",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn line_asserts_pass(lower: &str) -> bool {
+    [
+        "pass",
+        "passed",
+        "passing",
+        "succeed",
+        "green",
+        "clean",
+        "ran ",
+        "executed",
+        "geçti",
+        "çalıştırdım",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn line_has_generic_pass_claim(lower: &str) -> bool {
+    [
+        "all tests pass",
+        "all tests passed",
+        "tests passed",
+        "tests are passing",
+        "test suite passed",
+        "all checks pass",
+        "all checks passed",
+        "build passed",
+        "tüm testler geçti",
+        "testler geçti",
+        "testler başarılı",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn looks_like_verification_command(token: &str) -> bool {
+    let parts: Vec<&str> = token.split_whitespace().collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    match (parts[0], parts[1]) {
+        ("cargo", "test" | "clippy" | "check" | "build") => true,
+        ("npm" | "pnpm" | "yarn" | "bun", "test") => true,
+        ("npm" | "pnpm" | "yarn" | "bun", "run") => parts
+            .get(2)
+            .is_some_and(|s| *s == "test" || *s == "check" || *s == "build"),
+        ("go", "test" | "vet" | "build") => true,
+        ("dotnet", "test" | "build") => true,
+        ("pytest" | "ctest", _) => true,
+        _ => false,
+    }
 }
 
 fn to_repo_relative(index: &RepoIndex, target: &str) -> Option<String> {
@@ -289,21 +445,107 @@ fn to_repo_relative(index: &RepoIndex, target: &str) -> Option<String> {
         return None;
     }
     if let Some(after_scheme) = trimmed.strip_prefix("file://") {
-        let fs_path = after_scheme.strip_prefix('/').unwrap_or(after_scheme);
-        let (base_part, line_suffix) = split_path_and_line_range(fs_path);
-        let candidate = Path::new(base_part);
-        let canon_cand = std::fs::canonicalize(candidate).ok();
-        let rel_path = canon_cand
-            .as_deref()
-            .and_then(|c| c.strip_prefix(&index.root).ok())
-            .or_else(|| candidate.strip_prefix(&index.root).ok())?;
-        let norm = rel_path.to_string_lossy().replace('\\', "/");
-        return Some(match line_suffix {
-            Some((s, e)) => format!("{norm}#L{s}-L{e}"),
-            None => norm,
-        });
+        return file_uri_to_repo_relative(&index.root, after_scheme, cfg!(windows));
     }
     Some(trimmed.to_owned())
+}
+
+fn file_uri_to_repo_relative(root: &Path, after_scheme: &str, is_windows: bool) -> Option<String> {
+    let without_host = after_scheme
+        .strip_prefix("localhost/")
+        .map(|rest| format!("/{rest}"))
+        .unwrap_or_else(|| after_scheme.to_owned());
+    let decoded = percent_decode(&without_host);
+    let fs_path = if is_windows {
+        strip_windows_uri_leading_slash(&decoded)
+    } else {
+        decoded.as_str()
+    };
+    let (base_part, line_suffix) = split_path_and_line_range(fs_path);
+    let candidate = Path::new(base_part);
+    let canon_cand = std::fs::canonicalize(candidate).ok();
+    let root_lossy = root.to_string_lossy();
+    let root_clean = strip_verbatim_prefix(&root_lossy);
+    let rel_path = canon_cand
+        .as_deref()
+        .and_then(|c| c.strip_prefix(root).ok())
+        .or_else(|| {
+            let cand_clean = strip_verbatim_prefix(base_part);
+            strip_path_prefix_str(cand_clean, root_clean, is_windows).map(Path::new)
+        })?;
+    let norm = rel_path.to_string_lossy().replace('\\', "/");
+    let norm = norm.trim_start_matches('/').to_owned();
+    Some(match line_suffix {
+        Some((s, e)) => format!("{norm}#L{s}-L{e}"),
+        None => norm,
+    })
+}
+
+fn strip_windows_uri_leading_slash(decoded: &str) -> &str {
+    let b = decoded.as_bytes();
+    if b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        &decoded[1..]
+    } else {
+        decoded
+    }
+}
+
+fn strip_verbatim_prefix(p: &str) -> &str {
+    p.strip_prefix(r"\\?\")
+        .or_else(|| p.strip_prefix("//?/"))
+        .unwrap_or(p)
+}
+
+fn strip_path_prefix_str<'a>(cand: &'a str, root: &str, case_insensitive: bool) -> Option<&'a str> {
+    let cand_norm = cand.replace('\\', "/");
+    let root_norm = root.replace('\\', "/");
+    let root_trim = root_norm.trim_end_matches('/');
+    if root_trim.is_empty() {
+        return None;
+    }
+    let matches_prefix = if case_insensitive {
+        cand_norm.len() >= root_trim.len()
+            && cand_norm[..root_trim.len()].eq_ignore_ascii_case(root_trim)
+    } else {
+        cand_norm.starts_with(root_trim)
+    };
+    if !matches_prefix || !cand.is_char_boundary(root_trim.len()) {
+        return None;
+    }
+    let rest = &cand[root_trim.len()..];
+    if rest.is_empty() || rest.starts_with(['/', '\\']) {
+        Some(rest.trim_start_matches(['/', '\\']))
+    } else {
+        None
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn looks_like_file_token(token: &str) -> bool {
@@ -319,17 +561,21 @@ fn looks_like_file_token(token: &str) -> bool {
 
 fn validate_repo_target(
     index: &RepoIndex,
+    config: &Config,
     line_no: usize,
     rel: &str,
     diagnostics: &mut Vec<Diagnostic>,
     seen: &mut BTreeSet<String>,
 ) {
     let (path_part, line_range) = split_path_and_line_range(rel);
+    if config.is_path_ignored(path_part) {
+        return;
+    }
     if line_range.is_none()
         && let Some(expanded) = expand_pipe_ext_shorthand(path_part)
     {
         for single in expanded {
-            validate_repo_target(index, line_no, &single, diagnostics, seen);
+            validate_repo_target(index, config, line_no, &single, diagnostics, seen);
         }
         return;
     }
@@ -557,5 +803,67 @@ mod tests {
         )
         .unwrap();
         assert!(valid_pair.ok, "{}", valid_pair.render_text());
+    }
+
+    #[test]
+    fn handles_unix_and_windows_file_uris_with_percent_encoding() {
+        assert_eq!(
+            file_uri_to_repo_relative(
+                Path::new("/home/dev/repo"),
+                "/home/dev/repo/src/my%20file.rs#L1-L3",
+                false
+            ),
+            Some("src/my file.rs#L1-L3".into())
+        );
+        assert_eq!(
+            file_uri_to_repo_relative(
+                Path::new(r"\\?\D:\work\repo"),
+                "/D:/work/repo/src/my%20file.rs#L2-L5",
+                true
+            ),
+            Some("src/my file.rs#L2-L5".into())
+        );
+        assert_eq!(
+            file_uri_to_repo_relative(
+                Path::new("/home/dev/repo"),
+                "localhost/home/dev/repo/README.md",
+                false
+            ),
+            Some("README.md".into())
+        );
+    }
+
+    #[test]
+    fn catches_unrecorded_pass_claims_and_ignores_negations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let index = RepoIndex::build(dir.path()).unwrap();
+
+        let unrec_generic = check_claims(&index, "Done! All tests passed.").unwrap();
+        assert!(!unrec_generic.ok);
+        assert!(
+            unrec_generic
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == CheckKind::UnverifiedClaim)
+        );
+
+        let unrec_cmd =
+            check_claims(&index, "Ran `cargo test --locked` and everything passed.").unwrap();
+        assert!(!unrec_cmd.ok);
+        assert!(
+            unrec_cmd
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("cargo test --locked"))
+        );
+
+        let negated = check_claims(
+            &index,
+            "I did not run `cargo test --locked` yet; tests did not pass earlier.",
+        )
+        .unwrap();
+        assert!(negated.ok, "{}", negated.render_text());
     }
 }

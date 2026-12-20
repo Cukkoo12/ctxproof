@@ -285,3 +285,22 @@ fn init_writes_config_gitignore_and_prints_agent_rule() {
     let gitignore = std::fs::read_to_string(root.join(".gitignore")).unwrap();
     assert!(gitignore.lines().any(|l| l.trim() == ".ctxproof/"));
 }
+
+#[test]
+fn init_git_hook_installs_pre_commit_and_prints_claude_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init"]);
+
+    let init_out = Command::new(bin())
+        .args(["--root", &root.to_string_lossy(), "init", "--git-hook"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+    let stdout = String::from_utf8_lossy(&init_out.stdout);
+    assert!(stdout.contains("\"Stop\""), "{stdout}");
+    let hook = root.join(".git/hooks/pre-commit");
+    assert!(hook.is_file());
+    let body = std::fs::read_to_string(&hook).unwrap();
+    assert!(body.contains("exec ctxproof check"), "{body}");
+}

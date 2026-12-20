@@ -140,16 +140,17 @@ pub fn check_docs_with_config(
         let doc_path = PathBuf::from(doc_rel);
         let doc_parent = doc_path.parent().unwrap_or_else(|| Path::new(""));
         let is_instruction_file = is_ai_instruction_file(doc_rel);
-        let mut line_rewrites: Vec<(String, String)> = Vec::new();
+        let mut line_rewrites: Vec<(usize, usize, String)> = Vec::new();
+        let mut fix_diagnostics: Vec<Diagnostic> = Vec::new();
 
         let parsed = scan_markdown(&content);
         for link in parsed.links {
-            if let Some((old_target, new_target, fix_msg)) = fix
+            if let Some((start, end, new_target, fix_msg)) = fix
                 .then(|| try_fix_symbol_link(index, doc_parent, &link))
                 .flatten()
             {
-                line_rewrites.push((old_target, new_target));
-                diagnostics.push(Diagnostic::new(
+                line_rewrites.push((start, end, new_target));
+                fix_diagnostics.push(Diagnostic::new(
                     Severity::Info,
                     CheckKind::BrokenLineRange,
                     Some(doc_path.clone()),
@@ -169,11 +170,26 @@ pub fn check_docs_with_config(
             );
         }
         if !line_rewrites.is_empty() {
+            line_rewrites.sort_by_key(|a| std::cmp::Reverse(a.0));
             let mut updated = content.clone();
-            for (old, new) in line_rewrites {
-                updated = updated.replacen(&format!("({old})"), &format!("({new})"), 1);
+            let mut prev_start = usize::MAX;
+            for (start, end, new_target) in line_rewrites {
+                if end <= start || end > updated.len() || end > prev_start {
+                    continue;
+                }
+                updated.replace_range(start..end, &new_target);
+                prev_start = start;
             }
-            let _ = std::fs::write(&abs, updated);
+            match std::fs::write(&abs, updated) {
+                Ok(()) => diagnostics.extend(fix_diagnostics),
+                Err(err) => diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    CheckKind::ProcessError,
+                    Some(doc_path.clone()),
+                    None,
+                    format!("failed to write updated links to `{doc_rel}`: {err}"),
+                )),
+            }
         }
         for span in parsed.backticks {
             if looks_like_command(&span.text) {
@@ -290,6 +306,8 @@ struct MarkdownLink {
     line: usize,
     label: String,
     target: String,
+    target_start: usize,
+    target_end: usize,
 }
 
 #[derive(Debug, Default)]
@@ -304,8 +322,16 @@ fn scan_markdown(text: &str) -> ParsedMarkdown {
     let mut in_fence = false;
     let mut fence_shell = false;
     let mut fence_len = 0usize;
+    let mut line_offset = 0usize;
 
-    for (idx, raw_line) in text.lines().enumerate() {
+    for (idx, chunk) in text.split_inclusive('\n').enumerate() {
+        let raw_line = chunk
+            .strip_suffix('\n')
+            .unwrap_or(chunk)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| chunk.strip_suffix('\n').unwrap_or(chunk));
+        let cur_offset = line_offset;
+        line_offset += chunk.len();
         let line_no = idx + 1;
         let trimmed = raw_line.trim_start();
         let backtick_run = trimmed.bytes().take_while(|&b| b == b'`').count();
@@ -342,14 +368,19 @@ fn scan_markdown(text: &str) -> ParsedMarkdown {
             continue;
         }
 
-        extract_links_in_line(raw_line, line_no, &mut out.links);
+        extract_links_in_line(raw_line, cur_offset, line_no, &mut out.links);
         extract_backticks_in_line(raw_line, line_no, &mut out.backticks);
     }
 
     out
 }
 
-fn extract_links_in_line(line: &str, line_no: usize, out: &mut Vec<MarkdownLink>) {
+fn extract_links_in_line(
+    line: &str,
+    line_offset: usize,
+    line_no: usize,
+    out: &mut Vec<MarkdownLink>,
+) {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -367,8 +398,14 @@ fn extract_links_in_line(line: &str, line_no: usize, out: &mut Vec<MarkdownLink>
                 }
             }
             if depth == 0 {
-                let target = line[i + 2..j].trim();
-                let target = target.split_whitespace().next().unwrap_or("");
+                let inner = &line[i + 2..j];
+                let lead_ws = inner.len() - inner.trim_start().len();
+                let after_ws = &inner[lead_ws..];
+                let raw_tok_len = after_ws.find(char::is_whitespace).unwrap_or(after_ws.len());
+                let raw_tok = &after_ws[..raw_tok_len];
+                let trim_left = raw_tok.len() - raw_tok.trim_start_matches(['<', '>']).len();
+                let trim_right = raw_tok.len() - raw_tok.trim_end_matches(['<', '>']).len();
+                let target = raw_tok.trim_matches(['<', '>']);
                 if !target.is_empty()
                     && !target.starts_with('#')
                     && !target.contains("://")
@@ -378,10 +415,14 @@ fn extract_links_in_line(line: &str, line_no: usize, out: &mut Vec<MarkdownLink>
                         .rfind('[')
                         .map(|open| line[open + 1..i].trim().to_owned())
                         .unwrap_or_default();
+                    let target_start = line_offset + i + 2 + lead_ws + trim_left;
+                    let target_end = line_offset + i + 2 + lead_ws + raw_tok_len - trim_right;
                     out.push(MarkdownLink {
                         line: line_no,
                         label,
-                        target: target.trim_matches(|c| c == '<' || c == '>').to_owned(),
+                        target: target.to_owned(),
+                        target_start,
+                        target_end,
                     });
                 }
                 i = j + 1;
@@ -540,7 +581,7 @@ fn try_fix_symbol_link(
     index: &RepoIndex,
     doc_parent: &Path,
     link: &MarkdownLink,
-) -> Option<(String, String, String)> {
+) -> Option<(usize, usize, String, String)> {
     let has_res_prefix = index.projects.godot && link.target.starts_with("res://");
     let stripped_target = strip_godot_res_prefix(&link.target, index.projects.godot);
     let (raw_path, Some((old_start, old_end))) = split_path_and_line_range(stripped_target) else {
@@ -595,7 +636,7 @@ fn try_fix_symbol_link(
         "fixed shifted line range `{}` -> `{}` for symbol `{sym_query}`",
         link.target, new_target
     );
-    Some((link.target.clone(), new_target, msg))
+    Some((link.target_start, link.target_end, new_target, msg))
 }
 
 fn validate_path_ref(
@@ -1105,6 +1146,37 @@ mod tests {
 
         let updated = std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
         assert!(updated.contains("src/lib.rs#L3-L5"), "{updated}");
+    }
+
+    #[test]
+    fn fixes_only_the_matching_duplicate_target_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "// header\n// moved\npub fn real_fn() {\n    let _ = 1;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            "Overview: [header note](src/lib.rs#L1-L2)\nSymbol: [`real_fn`](src/lib.rs#L1-L2)\n",
+        )
+        .unwrap();
+
+        let index = RepoIndex::build(dir.path()).unwrap();
+        let manifests = ProjectManifests::discover(&index);
+        let fixed = check_docs_with_config(&index, &manifests, &Config::default(), true);
+        assert!(fixed.ok, "{}", fixed.render_text());
+
+        let updated = std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
+        assert!(
+            updated.contains("[header note](src/lib.rs#L1-L2)"),
+            "unrelated link must stay untouched: {updated}"
+        );
+        assert!(
+            updated.contains("[`real_fn`](src/lib.rs#L3-L5)"),
+            "matching symbol link must update: {updated}"
+        );
     }
 
     #[test]

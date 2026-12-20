@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ pub struct Config {
     pub rust_edition: Option<String>,
     /// Per-formatter toggles for `ctxproof diff`.
     pub formatters: FormatterConfig,
+    /// Execution limits for `ctxproof verify` and MCP `run_verified`.
+    pub verify: VerifyConfig,
 }
 
 /// Formatter switches under `[formatters]` in `.ctxproof.toml`.
@@ -31,6 +34,9 @@ pub struct Config {
 pub struct FormatterConfig {
     pub rustfmt: bool,
     pub ruff: bool,
+    pub gofmt: bool,
+    pub clang_format: bool,
+    pub prettier: bool,
 }
 
 impl Default for FormatterConfig {
@@ -38,6 +44,28 @@ impl Default for FormatterConfig {
         Self {
             rustfmt: true,
             ruff: true,
+            gofmt: true,
+            clang_format: true,
+            prettier: true,
+        }
+    }
+}
+
+/// Execution limits under `[verify]` in `.ctxproof.toml`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VerifyConfig {
+    /// Maximum seconds to wait before killing a command (`0` disables timeout).
+    pub timeout_secs: u64,
+    /// Maximum bytes captured per stream (stdout / stderr) before truncating.
+    pub max_output_bytes: usize,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 300,
+            max_output_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -98,6 +126,44 @@ impl Config {
         Ok(true)
     }
 
+    /// Installs a POSIX `pre-commit` git hook running `ctxproof check`.
+    /// Returns `Ok(Some(path))` if written, or `Ok(None)` if not a git repo or hook exists without `force`.
+    pub fn write_git_pre_commit_hook(root: &Path, force: bool) -> Result<Option<PathBuf>> {
+        let hook_path = match Command::new("git")
+            .args(["rev-parse", "--git-path", "hooks/pre-commit"])
+            .current_dir(root)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if raw.is_empty() {
+                    return Ok(None);
+                }
+                let p = PathBuf::from(raw);
+                if p.is_absolute() { p } else { root.join(p) }
+            }
+            _ if root.join(".git").is_dir() => root.join(".git/hooks/pre-commit"),
+            _ => return Ok(None),
+        };
+        if hook_path.exists() && !force {
+            return Ok(None);
+        }
+        if let Some(parent) = hook_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(&hook_path, GIT_PRE_COMMIT_HOOK)
+            .with_context(|| format!("writing {}", hook_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook_path)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms)?;
+        }
+        Ok(Some(hook_path))
+    }
+
     /// True if `rel_path` matches any entry in `ignore_paths`.
     #[must_use]
     pub fn is_path_ignored(&self, rel_path: &str) -> bool {
@@ -105,6 +171,21 @@ impl Config {
         self.ignore_paths
             .iter()
             .any(|pat| glob_prefix_match(pat, &norm))
+    }
+
+    /// True if an entire directory can safely be pruned during walking (only for `dir/**` patterns).
+    #[must_use]
+    pub fn is_dir_ignored(&self, rel_dir: &str) -> bool {
+        let norm = rel_dir.trim_end_matches('/').replace('\\', "/");
+        self.ignore_paths.iter().any(|pat| {
+            let p = pat.trim().replace('\\', "/");
+            if let Some(prefix) = p.strip_suffix("/**")
+                && !prefix.contains(['*', '?'])
+            {
+                return norm == prefix || norm.starts_with(&format!("{prefix}/"));
+            }
+            false
+        })
     }
 
     /// True if `cmd` matches any entry in `ignore_commands`.
@@ -221,7 +302,32 @@ disable_checks = []
 [formatters]
 rustfmt = true
 ruff = true
+gofmt = true
+clang_format = true
+prettier = true
+
+[verify]
+timeout_secs = 300
+max_output_bytes = 8388608
 "#;
+
+/// POSIX `pre-commit` hook installed by `ctxproof init --git-hook`.
+pub const GIT_PRE_COMMIT_HOOK: &str =
+    "#!/bin/sh\n# Installed by ctxproof init --git-hook\nexec ctxproof check\n";
+
+/// Ready-to-paste Claude Code `Stop` hook snippet enforcing `ctxproof diff` before finishing.
+pub const CLAUDE_HOOK_SNIPPET: &str = r#"{
+  "hooks": {
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          { "type": "command", "command": "ctxproof diff" }
+        ]
+      }
+    ]
+  }
+}"#;
 
 #[cfg(test)]
 mod tests {
@@ -293,5 +399,45 @@ disable_checks = ["leftover-debug"]
 
         let text = std::fs::read_to_string(git_repo.path().join(".gitignore")).unwrap();
         assert_eq!(text, "target/\n.ctxproof/\n");
+    }
+
+    #[test]
+    fn write_git_pre_commit_hook_respects_force_and_skips_non_git() {
+        let non_git = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Config::write_git_pre_commit_hook(non_git.path(), false).unwrap(),
+            None
+        );
+
+        let git_repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(git_repo.path().join(".git/hooks")).unwrap();
+        let hook = Config::write_git_pre_commit_hook(git_repo.path(), false)
+            .unwrap()
+            .expect("should write hook");
+        assert!(hook.is_file());
+        assert_eq!(
+            Config::write_git_pre_commit_hook(git_repo.path(), false).unwrap(),
+            None
+        );
+        std::fs::write(&hook, "#!/bin/sh\necho custom\n").unwrap();
+        assert!(
+            Config::write_git_pre_commit_hook(git_repo.path(), true)
+                .unwrap()
+                .is_some()
+        );
+        let body = std::fs::read_to_string(&hook).unwrap();
+        assert!(body.contains("exec ctxproof check"));
+    }
+
+    #[test]
+    fn is_dir_ignored_only_prunes_recursive_glob_prefixes() {
+        let cfg = Config {
+            ignore_paths: vec!["examples/**".into(), "scenes/*/visual.tscn".into()],
+            ..Config::default()
+        };
+        assert!(cfg.is_dir_ignored("examples"));
+        assert!(cfg.is_dir_ignored("examples/sub"));
+        assert!(!cfg.is_dir_ignored("scenes"));
+        assert!(!cfg.is_dir_ignored("scenes/player"));
     }
 }

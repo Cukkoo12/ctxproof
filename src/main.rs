@@ -1,18 +1,19 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use ctxproof::claims::check_claims_with_config;
-use ctxproof::config::Config;
+use ctxproof::config::{CLAUDE_HOOK_SNIPPET, Config};
 use ctxproof::diff::check_diff_with_config;
 use ctxproof::docs::check_docs_with_config;
 use ctxproof::manifests::ProjectManifests;
 use ctxproof::mcp::{render_repo_map, render_symbol_slices, serve_stdio};
 use ctxproof::model::{CheckKind, Diagnostic, Report, Severity};
 use ctxproof::symbols::RepoIndex;
-use ctxproof::verify::{inspect_receipts, run_verified};
+use ctxproof::verify::{inspect_receipts, run_verified_with_options};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputFormat {
@@ -44,9 +45,12 @@ struct Cli {
 enum Commands {
     /// Create a starter `.ctxproof.toml` configuration file in the repository root.
     Init {
-        /// Overwrite an existing `.ctxproof.toml`.
+        /// Overwrite an existing `.ctxproof.toml` (and existing hook when `--git-hook` is set).
         #[arg(long)]
         force: bool,
+        /// Install a `pre-commit` git hook running `ctxproof check`.
+        #[arg(long)]
+        git_hook: bool,
     },
     /// Audit AGENTS.md, CLAUDE.md, GEMINI.md, SKILL.md, and README files for context rot.
     Docs {
@@ -58,6 +62,9 @@ enum Commands {
     Diff,
     /// Run a check command, distill logs, and write a tree-fingerprint freshness receipt.
     Verify {
+        /// Optional timeout in seconds overriding `.ctxproof.toml` `[verify].timeout_secs` (0 disables).
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Command and arguments to execute.
         #[arg(required = true, last = true)]
         cmd: Vec<String>,
@@ -108,7 +115,7 @@ fn main() -> ExitCode {
 fn run() -> Result<bool> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Init { force } => {
+        Commands::Init { force, git_hook } => {
             if Config::write_starter(&cli.root, force)? {
                 println!("Created `{}`.", cli.root.join(".ctxproof.toml").display());
             } else {
@@ -123,14 +130,26 @@ fn run() -> Result<bool> {
                     cli.root.join(".gitignore").display()
                 );
             }
+            if git_hook {
+                if let Some(hook_path) = Config::write_git_pre_commit_hook(&cli.root, force)? {
+                    println!(
+                        "Installed git pre-commit hook at `{}`.",
+                        hook_path.display()
+                    );
+                } else {
+                    println!(
+                        "Skipped git pre-commit hook (not a git repo, or hook already exists without `--force`)."
+                    );
+                }
+            }
             println!(
-                "\n1) Register MCP:\n  claude mcp add -s user ctxproof -- ctxproof mcp\n  codex mcp add ctxproof -- ctxproof mcp\n\nOr add to mcp_config.json:\n{{\n  \"mcpServers\": {{\n    \"ctxproof\": {{ \"command\": \"ctxproof\", \"args\": [\"mcp\"] }}\n  }}\n}}\n\n2) Paste into CLAUDE.md / AGENTS.md so agents actively use ctxproof:\n- Before reading large source files, use `ctxproof` `repo_map` + `read_symbol`.\n- Run tests/builds via `run_verified` to record freshness receipts.\n- Before replying, run `verify_diff` (and `verify_docs` / `check_claims` when citing files, symbols, or test results)."
+                "\n1) Register MCP:\n  claude mcp add -s user ctxproof -- ctxproof mcp\n  codex mcp add ctxproof -- ctxproof mcp\n\nOr add to mcp_config.json:\n{{\n  \"mcpServers\": {{\n    \"ctxproof\": {{ \"command\": \"ctxproof\", \"args\": [\"mcp\"] }}\n  }}\n}}\n\n2) Paste into CLAUDE.md / AGENTS.md so agents actively use ctxproof:\n- Before reading large source files, use `ctxproof` `repo_map` + `read_symbol`.\n- Run tests/builds via `run_verified` to record freshness receipts.\n- Before replying, run `verify_diff` (and `verify_docs` / `check_claims` when citing files, symbols, or test results).\n\n3) Optional enforceable hooks:\n- Git pre-commit: `ctxproof init --git-hook`\n- Claude Code (~/.claude/settings.json or .claude/settings.json):\n{CLAUDE_HOOK_SNIPPET}"
             );
             Ok(true)
         }
         Commands::Docs { fix } => {
             let config = Config::load(&cli.root)?;
-            let index = RepoIndex::build(&cli.root)?;
+            let index = RepoIndex::build_with_config(&cli.root, &config)?;
             let manifests = ProjectManifests::discover(&index);
             let report = check_docs_with_config(&index, &manifests, &config, fix);
             emit_report(&report, cli.format)
@@ -140,8 +159,16 @@ fn run() -> Result<bool> {
             let report = check_diff_with_config(&cli.root, &config)?;
             emit_report(&report, cli.format)
         }
-        Commands::Verify { cmd } => {
-            let (report, receipt) = run_verified(&cli.root, &cmd)?;
+        Commands::Verify { timeout, cmd } => {
+            let config = Config::load(&cli.root)?;
+            let timeout_secs = timeout.unwrap_or(config.verify.timeout_secs);
+            let limit = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
+            let max_bytes = if config.verify.max_output_bytes == 0 {
+                8 * 1024 * 1024
+            } else {
+                config.verify.max_output_bytes
+            };
+            let (report, receipt) = run_verified_with_options(&cli.root, &cmd, limit, max_bytes)?;
             match cli.format {
                 OutputFormat::Text => {
                     print!("{}", report.render_text());
@@ -172,13 +199,13 @@ fn run() -> Result<bool> {
                 _ => unreachable!(),
             };
             let config = Config::load(&cli.root)?;
-            let index = RepoIndex::build(&cli.root)?;
+            let index = RepoIndex::build_with_config(&cli.root, &config)?;
             let report = check_claims_with_config(&index, &config, &body)?;
             emit_report(&report, cli.format)
         }
         Commands::Check => {
             let config = Config::load(&cli.root)?;
-            let index = RepoIndex::build(&cli.root)?;
+            let index = RepoIndex::build_with_config(&cli.root, &config)?;
             let manifests = ProjectManifests::discover(&index);
             let mut diags = Vec::new();
             let docs_report = check_docs_with_config(&index, &manifests, &config, false);
