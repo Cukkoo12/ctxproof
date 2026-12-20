@@ -37,6 +37,11 @@ struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 
+    /// Hook mode for agent and git hooks: when checks fail, write the report to
+    /// stderr (Claude Code shows a blocking hook's stderr to the agent).
+    #[arg(long, global = true)]
+    hook: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -152,12 +157,12 @@ fn run() -> Result<bool> {
             let index = RepoIndex::build_with_config(&cli.root, &config)?;
             let manifests = ProjectManifests::discover(&index);
             let report = check_docs_with_config(&index, &manifests, &config, fix);
-            emit_report(&report, cli.format)
+            emit_report(&report, cli.format, cli.hook)
         }
         Commands::Diff => {
             let config = Config::load(&cli.root)?;
             let report = check_diff_with_config(&cli.root, &config)?;
-            emit_report(&report, cli.format)
+            emit_report(&report, cli.format, cli.hook)
         }
         Commands::Verify { timeout, cmd } => {
             let config = Config::load(&cli.root)?;
@@ -201,7 +206,7 @@ fn run() -> Result<bool> {
             let config = Config::load(&cli.root)?;
             let index = RepoIndex::build_with_config(&cli.root, &config)?;
             let report = check_claims_with_config(&index, &config, &body)?;
-            emit_report(&report, cli.format)
+            emit_report(&report, cli.format, cli.hook)
         }
         Commands::Check => {
             let config = Config::load(&cli.root)?;
@@ -248,7 +253,7 @@ fn run() -> Result<bool> {
                 "combined check finished ({errors} errors, {warnings} warnings, {stale_count} stale receipts)"
             );
             let report = Report::from_diagnostics("check", index.root, summary, diags);
-            emit_report(&report, cli.format)
+            emit_report(&report, cli.format, cli.hook)
         }
         Commands::Status => {
             let receipts = inspect_receipts(&cli.root)?;
@@ -306,8 +311,13 @@ fn run() -> Result<bool> {
     }
 }
 
-fn emit_report(report: &Report, format: OutputFormat) -> Result<bool> {
+fn emit_report(report: &Report, format: OutputFormat, hook: bool) -> Result<bool> {
+    let to_stderr = hook && !report.ok;
+    if to_stderr {
+        eprint!("{}", report.render_text());
+    }
     match format {
+        OutputFormat::Text if to_stderr => {}
         OutputFormat::Text => print!("{}", report.render_text()),
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
         OutputFormat::Sarif => {

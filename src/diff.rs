@@ -69,10 +69,16 @@ pub fn check_diff_with_config(root: &Path, config: &Config) -> Result<Report> {
         }
     }
     if config.formatters.clang_format {
-        skipped_untouched += check_clang_format_on_changed(root, &summary, &mut diagnostics);
+        match check_clang_format_on_changed(root, &summary, &mut diagnostics) {
+            Ok(n) => skipped_untouched += n,
+            Err(tool) => unavailable.push(tool),
+        }
     }
     if config.formatters.prettier {
-        skipped_untouched += check_prettier_on_changed(root, &summary, &mut diagnostics);
+        match check_prettier_on_changed(root, &summary, &mut diagnostics) {
+            Ok(n) => skipped_untouched += n,
+            Err(tool) => unavailable.push(tool),
+        }
     }
 
     let diagnostics = config.filter_diagnostics(diagnostics);
@@ -594,18 +600,19 @@ fn check_clang_format_on_changed(
     root: &Path,
     summary: &DiffSummary,
     diagnostics: &mut Vec<Diagnostic>,
-) -> usize {
+) -> std::result::Result<usize, &'static str> {
     if !root.join(".clang-format").is_file() && !root.join("_clang-format").is_file() {
-        return 0;
+        return Ok(0);
     }
     let mut files = Vec::new();
     for ext in [".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"] {
         files.extend(collect_changed_by_ext(summary, ext));
     }
     if files.is_empty() {
-        return 0;
+        return Ok(0);
     }
-    let bin = resolve_program("clang-format");
+    const TOOL: &str = "clang-format";
+    let bin = resolve_program(TOOL);
     let mut skipped = 0usize;
     for rel in files {
         let output = match Command::new(&bin).arg(&rel).current_dir(root).output() {
@@ -623,7 +630,17 @@ fn check_clang_format_on_changed(
                 }
                 continue;
             }
-            Err(_) => return skipped,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(TOOL),
+            Err(e) => {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    CheckKind::ProcessError,
+                    Some(PathBuf::from(&rel)),
+                    None,
+                    format!("failed to execute `{TOOL}`: {e}"),
+                ));
+                continue;
+            }
         };
         if let Ok(hunks) = diff_formatted_bytes(root, &rel, &output.stdout) {
             skipped += filter_formatter_hunks(
@@ -635,14 +652,14 @@ fn check_clang_format_on_changed(
             );
         }
     }
-    skipped
+    Ok(skipped)
 }
 
 fn check_prettier_on_changed(
     root: &Path,
     summary: &DiffSummary,
     diagnostics: &mut Vec<Diagnostic>,
-) -> usize {
+) -> std::result::Result<usize, &'static str> {
     const PRETTIER_CONFIGS: &[&str] = &[
         ".prettierrc",
         ".prettierrc.json",
@@ -656,16 +673,17 @@ fn check_prettier_on_changed(
         "prettier.config.mjs",
     ];
     if !PRETTIER_CONFIGS.iter().any(|p| root.join(p).is_file()) {
-        return 0;
+        return Ok(0);
     }
     let mut files = Vec::new();
     for ext in [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"] {
         files.extend(collect_changed_by_ext(summary, ext));
     }
     if files.is_empty() {
-        return 0;
+        return Ok(0);
     }
-    let bin = resolve_program("prettier");
+    const TOOL: &str = "prettier";
+    let bin = resolve_program(TOOL);
     let mut skipped = 0usize;
     for rel in files {
         let output = match Command::new(&bin)
@@ -698,7 +716,17 @@ fn check_prettier_on_changed(
                 }
                 continue;
             }
-            Err(_) => return skipped,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(TOOL),
+            Err(e) => {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    CheckKind::ProcessError,
+                    Some(PathBuf::from(&rel)),
+                    None,
+                    format!("failed to execute `{TOOL}`: {e}"),
+                ));
+                continue;
+            }
         };
         if let Ok(hunks) = diff_formatted_bytes(root, &rel, &output.stdout) {
             skipped += filter_formatter_hunks(
@@ -710,7 +738,7 @@ fn check_prettier_on_changed(
             );
         }
     }
-    skipped
+    Ok(skipped)
 }
 
 fn diff_formatted_bytes(

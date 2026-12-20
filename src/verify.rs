@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -120,9 +121,17 @@ pub fn run_verified_with_options(
     anyhow::ensure!(!command.is_empty(), "command cannot be empty");
 
     let start = Instant::now();
-    let (exit_code, ok, timed_out, stdout_bytes, stdout_trunc, stderr_bytes, stderr_trunc) =
-        spawn_command_with_limits(root, command, timeout, max_output_bytes)
-            .with_context(|| format!("executing verification command `{}`", command.join(" ")))?;
+    let RunOutcome {
+        exit_code,
+        ok,
+        timed_out,
+        stdout: stdout_bytes,
+        stdout_truncated: stdout_trunc,
+        stderr: stderr_bytes,
+        stderr_truncated: stderr_trunc,
+        output_left_open,
+    } = spawn_command_with_limits(root, command, timeout, max_output_bytes)
+        .with_context(|| format!("executing verification command `{}`", command.join(" ")))?;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let mut combined = format!(
@@ -134,6 +143,10 @@ pub fn run_verified_with_options(
         combined.push_str(&format!(
             "\n[output truncated at {max_output_bytes} bytes per stream]"
         ));
+    }
+    if output_left_open {
+        combined
+            .push_str("\n[output may be incomplete: a background process kept stdout/stderr open]");
     }
     if timed_out {
         let secs = timeout.map_or(0.0, |d| d.as_secs_f64());
@@ -193,13 +206,37 @@ pub fn run_verified_with_options(
     ))
 }
 
-#[allow(clippy::type_complexity)]
+/// How long to keep reading stdout/stderr after the command itself has exited
+/// (or was killed) when a leftover background process still holds the pipes open.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+/// Result of one bounded command run.
+struct RunOutcome {
+    exit_code: i32,
+    ok: bool,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stdout_truncated: bool,
+    stderr: Vec<u8>,
+    stderr_truncated: bool,
+    /// True when a leftover process kept a pipe open past [`READER_GRACE`].
+    output_left_open: bool,
+}
+
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+type SharedCapture = Arc<Mutex<Capture>>;
+
 fn spawn_command_with_limits(
     root: &Path,
     command: &[String],
     timeout: Option<Duration>,
     max_output_bytes: usize,
-) -> std::io::Result<(i32, bool, bool, Vec<u8>, bool, Vec<u8>, bool)> {
+) -> std::io::Result<RunOutcome> {
     let mut cmd = if command.len() == 1 && command[0].contains(' ') {
         if cfg!(windows) {
             let mut c = Command::new("cmd");
@@ -217,23 +254,19 @@ fn spawn_command_with_limits(
         c
     };
 
-    let mut child = cmd
-        .current_dir(root)
+    // Verification commands are non-interactive: never let them read the
+    // terminal or (in MCP mode) the JSON-RPC stream on our stdin.
+    cmd.current_dir(root)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    process_tree::prepare(&mut cmd);
+    let mut child = cmd.spawn()?;
+    // Tracks the command and every process it starts, so a timeout can stop them all.
+    let tree = process_tree::attach(&child);
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let cap = max_output_bytes;
-    let out_handle = std::thread::spawn(move || match stdout_pipe {
-        Some(r) => read_capped(r, cap),
-        None => (Vec::new(), false),
-    });
-    let err_handle = std::thread::spawn(move || match stderr_pipe {
-        Some(r) => read_capped(r, cap),
-        None => (Vec::new(), false),
-    });
+    let (out_buf, out_handle) = spawn_reader(child.stdout.take(), max_output_bytes);
+    let (err_buf, err_handle) = spawn_reader(child.stderr.take(), max_output_bytes);
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -245,52 +278,254 @@ fn spawn_command_with_limits(
             && start.elapsed() >= limit
         {
             timed_out = true;
-            let _ = child.kill();
+            match &tree {
+                Some(tree) => tree.kill_all(),
+                None => {
+                    let _ = child.kill();
+                }
+            }
             break child.wait()?;
         }
         std::thread::sleep(Duration::from_millis(15));
     };
+    if let Some(tree) = tree {
+        tree.release(timed_out);
+    }
 
-    let (stdout_bytes, stdout_trunc) = out_handle.join().unwrap_or_default();
-    let (stderr_bytes, stderr_trunc) = err_handle.join().unwrap_or_default();
+    // Grandchildren that outlive the command can keep the pipes open; read
+    // what arrives during a short grace period instead of blocking forever.
+    let deadline = Instant::now() + READER_GRACE;
+    while !(out_handle.is_finished() && err_handle.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output_left_open = !(out_handle.is_finished() && err_handle.is_finished());
+    if out_handle.is_finished() {
+        let _ = out_handle.join();
+    }
+    if err_handle.is_finished() {
+        let _ = err_handle.join();
+    }
+    let (stdout, stdout_truncated) = take_capture(&out_buf);
+    let (stderr, stderr_truncated) = take_capture(&err_buf);
+
     let exit_code = if timed_out {
         -1
     } else {
         status.code().unwrap_or(-1)
     };
     let ok = !timed_out && status.success();
-    Ok((
+    Ok(RunOutcome {
         exit_code,
         ok,
         timed_out,
-        stdout_bytes,
-        stdout_trunc,
-        stderr_bytes,
-        stderr_trunc,
-    ))
+        stdout,
+        stdout_truncated,
+        stderr,
+        stderr_truncated,
+        output_left_open,
+    })
 }
 
-fn read_capped<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
-    let mut captured = Vec::new();
-    let mut truncated = false;
+fn spawn_reader<R: Read + Send + 'static>(
+    reader: Option<R>,
+    cap: usize,
+) -> (SharedCapture, std::thread::JoinHandle<()>) {
+    let buf: SharedCapture = Arc::default();
+    let sink = Arc::clone(&buf);
+    let handle = std::thread::spawn(move || {
+        if let Some(r) = reader {
+            read_capped(r, cap, &sink);
+        }
+    });
+    (buf, handle)
+}
+
+fn take_capture(buf: &SharedCapture) -> (Vec<u8>, bool) {
+    let mut guard = buf
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (std::mem::take(&mut guard.bytes), guard.truncated)
+}
+
+fn read_capped<R: Read>(mut reader: R, cap: usize, sink: &Mutex<Capture>) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if captured.len() < cap {
-                    let take = (cap - captured.len()).min(n);
-                    captured.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
+                let mut cap_state = sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let room = cap.saturating_sub(cap_state.bytes.len());
+                let take = room.min(n);
+                cap_state.bytes.extend_from_slice(&buf[..take]);
+                if take < n {
+                    cap_state.truncated = true;
                 }
             }
         }
     }
-    (captured, truncated)
+}
+
+/// Keeps track of a verification command and every process it starts, so that a
+/// timeout stops the whole tree instead of only the direct child.
+///
+/// - Unix: the command runs in its own process group; the group is killed on
+///   timeout, and Ctrl+C / SIGTERM / SIGHUP sent to ctxproof are forwarded to it.
+/// - Windows: the command runs in a Job Object with kill-on-close, so the job is
+///   terminated on timeout and also if ctxproof itself dies mid-run.
+#[cfg(unix)]
+mod process_tree {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    /// Process group of the command currently running, for signal forwarding.
+    static ACTIVE_PGID: AtomicI32 = AtomicI32::new(0);
+
+    pub(super) struct Tree {
+        pgid: i32,
+    }
+
+    pub(super) fn prepare(cmd: &mut Command) {
+        cmd.process_group(0);
+    }
+
+    pub(super) fn attach(child: &Child) -> Option<Tree> {
+        let pgid = i32::try_from(child.id()).ok()?;
+        install_signal_forwarding();
+        ACTIVE_PGID.store(pgid, Ordering::SeqCst);
+        Some(Tree { pgid })
+    }
+
+    impl Tree {
+        pub(super) fn kill_all(&self) {
+            // SAFETY: plain FFI call; a negative pid addresses the process group.
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+
+        /// Stops tracking the group. Processes the command left running after
+        /// a normal exit are left alone, as before.
+        pub(super) fn release(self, _timed_out: bool) {}
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = ACTIVE_PGID.compare_exchange(self.pgid, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+
+    fn install_signal_forwarding() {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            let handler = forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: installs an async-signal-safe handler; an ignored
+                // signal (e.g. under `nohup`) is put back to ignored.
+                unsafe {
+                    if libc::signal(sig, handler) == libc::SIG_IGN {
+                        libc::signal(sig, libc::SIG_IGN);
+                    }
+                }
+            }
+        });
+    }
+
+    extern "C" fn forward_signal(sig: libc::c_int) {
+        let pgid = ACTIVE_PGID.load(Ordering::SeqCst);
+        // SAFETY: only async-signal-safe calls (kill, signal, raise).
+        unsafe {
+            if pgid > 0 {
+                libc::kill(-pgid, sig);
+            }
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod process_tree {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Child, Command};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    pub(super) struct Tree {
+        job: HANDLE,
+    }
+
+    pub(super) fn prepare(_cmd: &mut Command) {}
+
+    pub(super) fn attach(child: &Child) -> Option<Tree> {
+        // SAFETY: plain Win32 calls on handles we own; failures fall back to
+        // killing only the direct child.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let tree = Tree { job };
+            if !tree.set_kill_on_close(true) {
+                return None;
+            }
+            if AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                return None;
+            }
+            Some(tree)
+        }
+    }
+
+    impl Tree {
+        fn set_kill_on_close(&self, on: bool) -> bool {
+            // SAFETY: `info` is a zeroed, correctly sized struct for this class.
+            unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                if on {
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                }
+                SetInformationJobObject(
+                    self.job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) != 0
+            }
+        }
+
+        pub(super) fn kill_all(&self) {
+            // SAFETY: valid job handle owned by `self`.
+            unsafe {
+                TerminateJobObject(self.job, 1);
+            }
+        }
+
+        /// Stops tracking the job. After a normal exit, kill-on-close is
+        /// turned off first so processes the command left running are kept,
+        /// matching Unix behaviour.
+        pub(super) fn release(self, timed_out: bool) {
+            if !timed_out {
+                self.set_kill_on_close(false);
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            // SAFETY: closes the job handle exactly once.
+            unsafe {
+                CloseHandle(self.job);
+            }
+        }
+    }
 }
 
 /// Resolves bare executable names on Windows via `PATHEXT` so `.cmd`/`.bat` shims
@@ -550,6 +785,65 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored
             "{}",
             cap_receipt.compact_output
         );
+    }
+
+    #[test]
+    fn timeout_stops_grandchildren_holding_the_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        // The direct child (shell) starts a grandchild that keeps stdout open.
+        let cmd: Vec<String> = if cfg!(windows) {
+            vec![
+                "cmd".into(),
+                "/C".into(),
+                "powershell -NoProfile -Command Start-Sleep -Seconds 30".into(),
+            ]
+        } else {
+            vec!["sh".into(), "-c".into(), "sleep 30 | cat".into()]
+        };
+        let started = Instant::now();
+        let (report, receipt) =
+            run_verified_with_options(dir.path(), &cmd, Some(Duration::from_millis(500)), 1024)
+                .unwrap();
+        let elapsed = started.elapsed();
+        assert!(!receipt.ok);
+        assert!(report.render_text().contains("timed out"));
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "timeout should stop the whole process tree, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_background_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let cmd = vec!["sh".to_owned(), "-c".to_owned(), script];
+        let (_, receipt) =
+            run_verified_with_options(dir.path(), &cmd, Some(Duration::from_millis(500)), 1024)
+                .unwrap();
+        assert!(!receipt.ok);
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_owned();
+        // Give the kernel a moment to reap, then check the grandchild is gone.
+        let mut alive = true;
+        for _ in 0..50 {
+            // Gone, or a zombie waiting to be reaped, counts as stopped.
+            let stat = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+            alive = !stat.is_empty() && !stat.starts_with('Z');
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive, "grandchild {pid} survived the timeout");
     }
 
     #[test]

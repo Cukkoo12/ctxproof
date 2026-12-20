@@ -304,3 +304,64 @@ fn init_git_hook_installs_pre_commit_and_prints_claude_hook() {
     let body = std::fs::read_to_string(&hook).unwrap();
     assert!(body.contains("exec ctxproof check"), "{body}");
 }
+
+#[test]
+fn hook_mode_sends_failing_report_to_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init"]);
+    // Unformatted Rust makes `diff` fail via rustfmt.
+    std::fs::write(root.join("app.rs"), "fn main(){let x=1;}\n").unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", &root.to_string_lossy(), "diff", "--hook"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("[FAIL]"), "{stderr}");
+    assert!(stderr.contains("app.rs"), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "stdout should stay empty in hook mode"
+    );
+
+    // Without --hook the report stays on stdout.
+    let plain = Command::new(bin())
+        .args(["--root", &root.to_string_lossy(), "diff"])
+        .output()
+        .unwrap();
+    assert_eq!(plain.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("[FAIL]"));
+    assert!(String::from_utf8_lossy(&plain.stderr).trim().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_reports_missing_prettier_and_clang_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init"]);
+    std::fs::write(root.join(".prettierrc"), "{}\n").unwrap();
+    std::fs::write(root.join(".clang-format"), "BasedOnStyle: LLVM\n").unwrap();
+    std::fs::write(root.join("app.js"), "export const a = 1;\n").unwrap();
+    std::fs::write(root.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+
+    // PATH holds only `git`, so prettier and clang-format cannot be found.
+    let tools = tempfile::tempdir().unwrap();
+    let git_path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH");
+    std::os::unix::fs::symlink(git_path, tools.path().join("git")).unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", &root.to_string_lossy(), "diff"])
+        .env("PATH", tools.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("unavailable:"), "{stdout}");
+    assert!(stdout.contains("clang-format"), "{stdout}");
+    assert!(stdout.contains("prettier"), "{stdout}");
+}

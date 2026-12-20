@@ -140,20 +140,21 @@ Coding agents keep using built-in `Read`/`Bash` unless instructed to prefer `ctx
 
 ---
 
-## Features (v0.5.0)
+## Features (v0.5.1)
 
-- **`ctxproof init [--git-hook]`** — Writes `.ctxproof.toml`, adds `.ctxproof/` to `.gitignore` in git repos, optionally installs a `pre-commit` hook running `ctxproof check`, and prints ready-to-paste MCP + `CLAUDE.md`/`AGENTS.md` + Claude Code `Stop` hook setup instructions.
+- **`ctxproof init [--git-hook]`** — Writes `.ctxproof.toml`, adds `.ctxproof/` to `.gitignore` in git repos, optionally installs a `pre-commit` hook running `ctxproof check`, and prints ready-to-paste MCP + `CLAUDE.md`/`AGENTS.md` + Claude Code `Stop` hook (`ctxproof diff --hook`) setup instructions.
 - **`ctxproof docs [--fix]`** — Scans `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `RULES.md`, `CONTRIBUTING.md`, `README.md`, `docs/**/*.md`, `.cursorrules`, `.cursor/rules/**`, `.agents/**`, and `**/SKILL.md` (plus `extra_docs` in `.ctxproof.toml`) for:
   - Missing relative paths (including Godot `res://` links and multi-extension shorthand like `path/to/file.tscn|.gd`) and out-of-range `#Lstart-Lend` line links (`--fix` updates shifted `#L` links whose label uniquely matches an AST symbol in the target file)
   - Invalid `cargo -p` / `--features` / cargo aliases, `package.json` scripts, `Makefile` targets, and `justfile` recipes
   - Documented symbol declarations (`fn`, `func`, `struct`, `enum`, `trait`, `def`, `class`, `interface`, `record`, `namespace`, `signal`) verified with `tree-sitter` across **Rust, Python, TypeScript/TSX, JavaScript, Go, C, C++, C# (including Unity `.cs` projects, skipping `Library/`, `Temp/`, `Logs/`, `Obj/`), and GDScript (Godot `.gd` / `project.godot`, skipping `.godot/`, `.import/`, `.mono/`)**
   - Cross-file contradictions between AI instruction files and repo lockfiles (`npm` vs `pnpm` vs `yarn` vs `bun`)
 - **`ctxproof diff`** — Audits staged + unstaged `git diff` and all untracked files (including inside new directories via `-uall`) **strictly on edited lines**:
-  - Diff-scoped `rustfmt --check`, Python `ruff format --diff`, Go `gofmt -d`, plus opt-in repo-configured `clang-format` and `prettier` ignore untouched pre-existing formatting drift outside edited hunks (and distinguish missing binaries from formatter runtime/syntax errors)
+  - Diff-scoped `rustfmt --check`, Python `ruff format --diff`, Go `gofmt -d`, plus opt-in repo-configured `clang-format` and `prettier` ignore untouched pre-existing formatting drift outside edited hunks (and report missing binaries under `unavailable`, separately from formatter runtime/syntax errors)
   - Flags leftover debug statements (`dbg!`, `console.log`, `breakpoint()`, `pdb.set_trace()`, `TODO(agent)`) in added source files and credential/key patterns in any added lines
-- **`ctxproof verify [--timeout <secs>] -- <cmd>`** & **`ctxproof status`** — Runs checks (resolving Windows `.cmd`/`.bat` shims via `PATHEXT`) with configurable timeout and per-stream output cap, distills noisy compiler/test output down to actionable failures, and records a streaming `blake3` tree-fingerprint receipt under `.ctxproof/receipts.json`. Any edit invalidates matching receipts as **`STALE`**.
+- **`ctxproof verify [--timeout <secs>] -- <cmd>`** & **`ctxproof status`** — Runs checks (resolving Windows `.cmd`/`.bat` shims via `PATHEXT`) with configurable timeout and per-stream output cap (on timeout the whole process tree is stopped: a process group on Unix, a Job Object on Windows), distills noisy compiler/test output down to actionable failures, and records a streaming `blake3` tree-fingerprint receipt under `.ctxproof/receipts.json`. Any edit invalidates matching receipts as **`STALE`**.
 - **`ctxproof check-claims`** — Verifies draft PR descriptions or AI responses against live repo paths (`file://` with cross-platform Unix/Windows decoding and Godot `res://` links included), `#L` ranges, `tree-sitter` AST symbols (`Type::method`, `module::symbol`, `Type.Method`), and fresh passing test receipts (catching unrecorded passing claims while ignoring negated/failure statements).
 - **`ctxproof map [--symbol <name> --source]`** — Prints a token-compact AST symbol map or reads only the numbered AST source slice for a requested symbol.
+- **`--hook`** (global flag) — For agent and git hooks: a failing report goes to stderr, which Claude Code shows to the agent when a `Stop` hook blocks.
 - **`ctxproof check`** — Runs `docs`, `diff`, and stale-receipt checks in one pass.
 - **`ctxproof mcp`** — Exposes 7 tools over MCP `stdio` JSON-RPC 2.0: `verify_docs`, `verify_diff`, `run_verified`, `check_claims`, `repo_map`, `read_symbol`, and `receipt_status`.
 

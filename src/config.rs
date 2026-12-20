@@ -316,13 +316,13 @@ pub const GIT_PRE_COMMIT_HOOK: &str =
     "#!/bin/sh\n# Installed by ctxproof init --git-hook\nexec ctxproof check\n";
 
 /// Ready-to-paste Claude Code `Stop` hook snippet enforcing `ctxproof diff` before finishing.
+/// `--hook` sends a failing report to stderr, which Claude Code feeds back to the agent.
 pub const CLAUDE_HOOK_SNIPPET: &str = r#"{
   "hooks": {
     "Stop": [
       {
-        "matcher": "",
         "hooks": [
-          { "type": "command", "command": "ctxproof diff" }
+          { "type": "command", "command": "ctxproof diff --hook" }
         ]
       }
     ]
